@@ -1,0 +1,3 @@
+from .redeem_food101_dataset import Food101Dataset
+from .redeem_hatememes_dataset import HatememesDataset
+from .redeem_mmimdb_dataset import MMIMDbDataset

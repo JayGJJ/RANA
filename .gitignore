@@ -1,0 +1,29 @@
+# Datasets, checkpoints, and run outputs
+dataset
+checkpoints
+logs
+outputs/
+multirun/
+.cache/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Large model, tensor, and log artifacts
+*.pth
+*.pt
+*.ckpt
+*.bin
+*.safetensors
+*.npy
+*.npz
+*.pkl
+*.log

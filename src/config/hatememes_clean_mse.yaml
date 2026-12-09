@@ -1,0 +1,6 @@
+defaults:
+  - hatememes_paper
+  - _self_
+
+clean_reconstruction: true
+save_path: checkpoints/hatememes_clean_mse
