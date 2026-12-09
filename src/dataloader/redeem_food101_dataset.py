@@ -39,9 +39,9 @@ class Food101Dataset(torch.utils.data.Dataset):
 
             for i in i2i_list[:k]:
                 r_i = np.load(fr'dataset/memory_bank/food101/image/{i}.npy')
-                r_i_list.append(r_i.tolist())
+                r_i_list.append(r_i)
                 r_t = np.load(fr'dataset/memory_bank/food101/text/{i}.npy')
-                r_t_list.append(r_t.tolist())
+                r_t_list.append(r_t)
 
             r_l_list = self.i2i_r_l_list_list[index]
 
@@ -50,9 +50,9 @@ class Food101Dataset(torch.utils.data.Dataset):
 
             for i in t2t_list[:k]:
                 r_t = np.load(fr'dataset/memory_bank/food101/text/{i}.npy')
-                r_t_list.append(r_t.tolist())
+                r_t_list.append(r_t)
                 r_i = np.load(fr'dataset/memory_bank/food101/image/{i}.npy')
-                r_i_list.append(r_i.tolist())
+                r_i_list.append(r_i)
             r_l_list = self.t2t_r_l_list_list[index]
             
         elif self.missing_type == "text" or self.missing_type == "image" and self.missing_mask_list[index] == 1:
@@ -61,11 +61,11 @@ class Food101Dataset(torch.utils.data.Dataset):
 
             for i in i2i_list[:k]:
                 r_i = np.load(fr'dataset/memory_bank/food101/image/{i}.npy')
-                r_i_list.append(r_i.tolist())
+                r_i_list.append(r_i)
             
             for i in t2t_list[:k]:
                 r_t = np.load(fr'dataset/memory_bank/food101/text/{i}.npy')
-                r_t_list.append(r_t.tolist())
+                r_t_list.append(r_t)
             r_l_list = self.i2i_r_l_list_list[index]
         
         elif self.missing_type == "both" and self.missing_mask_list[index] == 0:
@@ -73,18 +73,18 @@ class Food101Dataset(torch.utils.data.Dataset):
             i2i_list = self.i2i_list[index]
             for i in i2i_list[:k]:
                 r_i = np.load(fr'dataset/memory_bank/food101/image/{i}.npy')
-                r_i_list.append(r_i.tolist())
+                r_i_list.append(r_i)
                 r_t = np.load(fr'dataset/memory_bank/food101/text/{i}.npy')
-                r_t_list.append(r_t.tolist())
+                r_t_list.append(r_t)
             r_l_list = self.i2i_r_l_list_list[index]
         
         elif self.missing_type == "both" and self.missing_mask_list[index] == 1:
             t2t_list = self.t2t_list[index]
             for i in t2t_list[:k]:
                 r_t = np.load(fr'dataset/memory_bank/food101/text/{i}.npy')
-                r_t_list.append(r_t.tolist())
+                r_t_list.append(r_t)
                 r_i = np.load(fr'dataset/memory_bank/food101/image/{i}.npy')
-                r_i_list.append(r_i.tolist())
+                r_i_list.append(r_i)
             r_l_list = self.t2t_r_l_list_list[index]
         
         elif self.missing_type == "both" and self.missing_mask_list[index] == 2:
@@ -93,11 +93,11 @@ class Food101Dataset(torch.utils.data.Dataset):
 
             for i in i2i_list[:k]:
                 r_i = np.load(fr'dataset/memory_bank/food101/image/{i}.npy')
-                r_i_list.append(r_i.tolist())
+                r_i_list.append(r_i)
             
             for i in t2t_list[:k]:
                 r_t = np.load(fr'dataset/memory_bank/food101/text/{i}.npy')
-                r_t_list.append(r_t.tolist())
+                r_t_list.append(r_t)
             
             r_l_list = self.i2i_r_l_list_list[index]
         

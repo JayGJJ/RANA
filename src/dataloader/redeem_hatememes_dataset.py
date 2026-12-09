@@ -48,9 +48,9 @@ class HatememesDataset(torch.utils.data.Dataset):
         text_ids = self.i2i_list[index] if missing == "text" else self.t2t_list[index]
         r_l_list = self.t2t_r_l_list_list[index] if missing == "image" else self.i2i_r_l_list_list[index]
         for i in image_ids[:k]:
-            r_i_list.append(np.load(f"dataset/memory_bank/hatememes/image/{i}.npy").tolist())
+            r_i_list.append(np.load(f"dataset/memory_bank/hatememes/image/{i}.npy"))
         for i in text_ids[:k]:
-            r_t_list.append(np.load(f"dataset/memory_bank/hatememes/text/{i}.npy").tolist())
+            r_t_list.append(np.load(f"dataset/memory_bank/hatememes/text/{i}.npy"))
         sample = {
             "image": image,
             "text": text,

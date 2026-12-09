@@ -441,8 +441,9 @@ class Collator:
         r_i_list = [item['r_i_list'] for item in batch]
         r_l_list = [item['r_l_list'] for item in batch]
         r_l_list = torch.tensor(r_l_list,dtype=torch.long)
-        r_t_list = torch.tensor(r_t_list,dtype=torch.float)
-        r_i_list = torch.tensor(r_i_list,dtype=torch.float)
+        # 直接组为 [B, K, token, hidden] 连续数组，避免逐个特征值转成 Python 对象。
+        r_t_list = torch.from_numpy(np.asarray(r_t_list, dtype=np.float32))
+        r_i_list = torch.from_numpy(np.asarray(r_i_list, dtype=np.float32))
         supervision = {}
         if "neighbor_texts" in batch[0]:
             texts = [text for item in batch for text in item["neighbor_texts"]]
