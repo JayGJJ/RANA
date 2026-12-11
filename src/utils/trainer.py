@@ -50,7 +50,9 @@ class NeighborStats:
             return
         cls, rec = preds["cls_effective_k"], preds["rec_effective_k"]
         labels = inputs["r_l_list"]
-        mixed = (labels != labels[:, :1]).any(dim=1)
+        mixed = preds.get("cls_mixed_labels")
+        if mixed is None:
+            mixed = (labels != labels[:, :1]).flatten(1).any(dim=1)
         # 分别统计所有标签提示、邻居标签不一致的提示，以及实际参与重建的缺失行。
         batch = torch.stack((cls.sum(), cls.new_tensor(cls.numel()), (cls * mixed).sum(),
                              mixed.sum(), rec.sum(), rec.new_tensor(rec.numel())))

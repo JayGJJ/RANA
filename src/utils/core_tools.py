@@ -456,6 +456,16 @@ class Collator:
                 values = torch.from_numpy(np.stack([batch[i]["paired_text"] for i in complete]))
                 m = masks[complete].unsqueeze(-1)
                 supervision["paired_text_mean"] = (values * m).sum(2) / m.sum(2)
+                if "t2t_labels" in batch[complete[0]]:
+                    rows = [batch[i] for i in complete]
+                    texts = [t for row in rows for t in row["t2t_texts"]]
+                    tm = self.tokenizer(texts, padding="max_length", truncation=True,
+                                        max_length=self.max_text_len, return_tensors="pt")["attention_mask"]
+                    tm = tm.reshape(len(rows), -1, self.max_text_len, 1)
+                    supervision["t2t_text_mean"] = (r_t_list[complete] * tm).sum(2) / tm.sum(2).clamp_min(1)
+                    supervision["t2t_image_mean"] = torch.from_numpy(np.stack([r["t2t_image_mean"] for r in rows]))
+                    for key in ("t2t_labels", "label_id_groups"):
+                        supervision[key] = torch.as_tensor(np.asarray([r[key] for r in rows]), dtype=torch.long)
         if "clean_target" in batch[0]:
             # 文本与图像序列长度不同；各组内保留原 batch 顺序以对齐预测。
             for modality in ("text", "image"):
@@ -541,7 +551,12 @@ def print_init_msg(logger, cfg):
     logger.info("Prompt Length: " + f"{cfg.model_para.prompt_len}")
     if cfg.model_para.get("cross_role", False):
         logger.info(f"Cross-role FFN dropout: {cfg.model_para.get('cross_role_dropout', 0.0)}")
+        logger.info(f"cross_role_attn_temp: {cfg.model_para.get('cross_role_attn_temp')}")
+        logger.info(f"roles_lr_scale: {cfg.optim_para.get('roles_lr_scale', 1.0)}, "
+                    f"roles_weight_decay: {cfg.optim_para.get('roles_weight_decay')}")
+        logger.info(f"Cross-role weight smoothing: {cfg.model_para.get('cross_role_weight_smooth', 0.0)}")
         logger.info(f"Cross-role state FiLM: {cfg.model_para.get('cross_role_state_film', False)}")
+        logger.info(f"Complete label source: {cfg.model_para.get('complete_label_source', 'i2i')}")
     logger.info("Training Starts!")
 
 def make_saving_folder_and_logger(cfg):
@@ -568,8 +583,26 @@ def make_saving_folder_and_logger(cfg):
     logger.addHandler(file_handler)
     return father_folder_name, folder_name, logger
 
-def get_optim(max_steps, model, lr, weight_decay, warmup_rate=0.1, use_warmup=False, **kwargs):
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+def get_optim(max_steps, model, lr, weight_decay, warmup_rate=0.1, use_warmup=False,
+              roles_lr_scale=1.0, roles_weight_decay=None, **kwargs):
+    if not roles_lr_scale > 0:
+        raise ValueError("roles_lr_scale must be positive.")
+    if roles_weight_decay is not None and not roles_weight_decay >= 0:
+        raise ValueError("roles_weight_decay must be nonnegative.")
+    params = model.parameters()
+    if roles_lr_scale != 1.0 or roles_weight_decay is not None:
+        base_params, role_params = [], []
+        for name, p in model.named_parameters():
+            if p.requires_grad:
+                (role_params if name.startswith("roles.") else base_params).append(p)
+        # baseline 无 roles 参数，保持原始单组参数顺序和优化器状态格式。
+        if role_params:
+            params = [
+                {"params": base_params},
+                {"params": role_params, "lr": lr * roles_lr_scale,
+                 "weight_decay": weight_decay if roles_weight_decay is None else roles_weight_decay},
+            ]
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
     
     # Compute warmup steps only if warmup is enabled
     warmup_steps = int(warmup_rate * max_steps) if use_warmup else 0

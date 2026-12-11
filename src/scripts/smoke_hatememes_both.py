@@ -1,18 +1,19 @@
 """从 REDEEM 根目录运行：PYTHONPATH=src python src/scripts/smoke_hatememes_both.py"""
+import argparse
 import numpy as np
 import torch
-import argparse
-from unittest.mock import patch
 
-from utils.core_tools import Collator, compute_loss, get_dataset, load_model
+from model.redeem import redeem
+from model.vilt import ViltConfig, ViltModel
+from utils.core_tools import Collator, compute_loss, get_dataset, get_optim, load_model
 from utils.trainer import NeighborStats, clean_reconstruction_loss
 
 
-def check(mode, roles, device, collator, state_film=False):
+def check(mode, roles, device, collator):
     config = dict(dataset_name="hatememes", model_name="redeem", missing_type=mode,
                   missing_rate=0.7, k=2, max_text_len=128, max_image_len=145,
                   prompt_pos=0, prompt_len=2, dropout_rate=0.2,
-                  cross_role=roles, cross_role_dropout=0.2, cross_role_state_film=roles and state_film, device=device)
+                  cross_role=roles, cross_role_dropout=0.2, device=device)
     model = load_model(**config).to(device)
     masks = (2, 1, 0, 0) if mode == "both" else (1, 0)
     for split in ("train", "valid", "test") if mode == "both" else ("train",):
@@ -42,16 +43,7 @@ def check(mode, roles, device, collator, state_film=False):
             targets = {m: batch.pop(f"clean_{m}_target", None) for m in ("text", "image")}
             mask = batch.pop("target_mask", None)
             with torch.set_grad_enabled(train):
-                if roles and state_film:
-                    with patch.object(model.roles, "joint", wraps=model.roles.joint) as joint:
-                        out = model(**batch, return_missing_prediction=train)
-                    query, keys = joint.call_args_list
-                    raw = [row["missing_mask"] for row in group]
-                    expected = raw if mode == "both" else [
-                        2 if m == 1 else int(mode == "image") for m in raw]
-                    assert query.args[2].tolist() == expected and keys.kwargs["state"] == 2
-                else:
-                    out = model(**batch, return_missing_prediction=train)
+                out = model(**batch, return_missing_prediction=train)
                 assert out["output"].shape == (len(group), 2) and out["output"].isfinite().all()
                 if roles:
                     stats = NeighborStats()
@@ -85,12 +77,182 @@ def check(mode, roles, device, collator, state_film=False):
         print(f"PASS {mode=} {roles=} {split=}", flush=True)
 
 
+def check_offline():
+    # 小型 ViLT 走实际 REDEEM 前向，无需下载权重；邻居标签刻意混合，避免梯度天然为零。
+    def build(**overrides):
+        torch.manual_seed(2026)
+        cfg = ViltConfig(hidden_size=16, intermediate_size=32, num_attention_heads=2,
+                         num_hidden_layers=1, vocab_size=32, image_size=16, patch_size=8,
+                         position_embedding_type="none")  # 仓库绝对位置插值只支持 768 维
+        kwargs = dict(cross_role=True, missing_type="both", cross_role_dropout=0.2)
+        kwargs.update(overrides)
+        return redeem(ViltModel(cfg), "hatememes", 4, 5, device="cpu", prompt_pos=0,
+                      prompt_len=2, dropout_rate=0.2, k=3, hs=16, **kwargs)
+
+    default = build()
+    def opt(model, **overrides):
+        return get_optim(10, model, lr=.001, weight_decay=.01, **overrides)
+
+    baseline = build(cross_role=False)
+    for model, kwargs in ((default, {}), (baseline, {}), (baseline, dict(roles_lr_scale=.4, roles_weight_decay=.05))):
+        groups = opt(model, **kwargs)[0].param_groups
+        assert len(groups) == 1 and groups[0]["lr"] == .001 and groups[0]["weight_decay"] == .01
+        assert list(map(id, groups[0]["params"])) == list(map(id, model.parameters()))
+    for scale, decay in ((.5, None), (1., 0.), (.5, .02)):
+        optimizer, scheduler = opt(default, roles_lr_scale=scale, roles_weight_decay=decay)
+        base, roles = optimizer.param_groups
+        for group, prefix in ((base, False), (roles, True)):
+            assert {id(p) for p in group["params"]} == {
+                id(p) for name, p in default.named_parameters() if p.requires_grad and name.startswith("roles.") == prefix}
+        assert (base["lr"], base["weight_decay"]) == (.001, .01)
+        assert (roles["lr"], roles["weight_decay"]) == (.001 * scale, .01 if decay is None else decay)
+        optimizer.step()
+        scheduler.step()
+        assert roles["lr"] == base["lr"] * scale
+    for kwargs in (dict(roles_lr_scale=0), dict(roles_lr_scale=-1), dict(roles_weight_decay=-.1)):
+        try:
+            opt(default, **kwargs)
+        except ValueError as exc:
+            assert next(iter(kwargs)) in str(exc)
+        else:
+            raise AssertionError("Invalid optimizer configuration accepted")
+    print("PASS roles optimizer: single-group compatibility, membership, decay, scaled LR schedule")
+    for invalid in (dict(cross_role_weight_smooth=-.1), dict(cross_role_weight_smooth=1.),
+                    dict(cross_role_weight_smooth=.3, cross_role=False)):
+        try:
+            build(**invalid)
+        except ValueError as exc:
+            assert "cross_role_weight_smooth" in str(exc)
+        else:
+            raise AssertionError("Invalid smoothing configuration accepted")
+
+    features = [torch.randn(4, 16), torch.randn(4, 16), torch.randn(4, 5, 16), torch.randn(4, 5, 16)]
+    ref = default.eval().roles
+    q = ref.label_q(ref.joint(*features[:2]))[:, None]
+    k = ref.label_k(ref.joint(*features[2:]))
+    original = (q @ k.transpose(1, 2) * q.size(-1) ** -0.5).softmax(-1)
+    torch.testing.assert_close(ref.neighbor_weights(*features), original, rtol=0, atol=0)
+    for invalid in (dict(cross_role_attn_temp=0), dict(cross_role_attn_temp=-.1),
+                    dict(cross_role_attn_temp=.5, cross_role=False)):
+        try:
+            build(**invalid)
+        except ValueError as exc:
+            assert "cross_role_attn_temp" in str(exc)
+        else:
+            raise AssertionError("Invalid cosine attention configuration accepted")
+    unit_q = torch.nn.functional.normalize(q, dim=-1)
+    unit_k = torch.nn.functional.normalize(k, dim=-1)
+    cosine = ((unit_q @ unit_k.transpose(1, 2)) / .5).softmax(-1)
+    for smooth in (0., .3):
+        cosine_head = build(cross_role_attn_temp=.5, cross_role_weight_smooth=smooth).eval().roles
+        cosine_head.load_state_dict(ref.state_dict(), strict=True)
+        w = cosine_head.neighbor_weights(*features)
+        expected = cosine if not smooth else (1. - smooth) * cosine + smooth / w.size(-1)
+        torch.testing.assert_close(w, expected, rtol=0, atol=0)
+        w[..., 0].sum().backward()
+        for projection in (cosine_head.label_q, cosine_head.label_k):
+            grad = projection.weight.grad
+            assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
+    print("PASS cosine attention: exact reference, temperature guards, smoothing and gradients")
+    head = build(cross_role_weight_smooth=.3).eval().roles
+    head.load_state_dict(ref.state_dict(), strict=True)
+    w = head.neighbor_weights(*features)
+    torch.testing.assert_close(w, .7 * original + .3 / 5)
+    torch.testing.assert_close(w.sum(-1), torch.ones_like(w[..., 0]))
+    assert (w >= .3 / 5).all()
+    w[..., 0].sum().backward()
+    for projection in (head.label_q, head.label_k):
+        grad = projection.weight.grad
+        assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
+    print("PASS weight smoothing: zero identity, normalization, floor, gradients, config guards")
+
+    model = build()
+    group_sizes = []
+    hooks = [gen.register_forward_pre_hook(lambda _, inputs: group_sizes.append(len(inputs[0])))
+             for gen in (model.generator_t, model.generator_i)]
+    for masks in ([0], [1], [2], [2, 0, 1, 2]):
+        n = len(masks)
+        mask = torch.tensor(masks)
+        args = dict(input_ids=torch.randint(0, 32, (n, 4)), token_type_ids=torch.zeros(n, 4).long(),
+                    attention_mask=torch.ones(n, 4).long(), pixel_values=torch.randn(n, 3, 16, 16),
+                    pixel_mask=torch.ones(n, 16, 16).long(), missing_mask=mask,
+                    r_l_list=torch.tensor([[0, 1, 0]] * n), r_i_list=torch.randn(n, 3, 5, 16),
+                    r_t_list=torch.randn(n, 3, 4, 16))
+        model.zero_grad(set_to_none=True)
+        group_sizes.clear()
+        out = model(**args, return_missing_prediction=True)
+        assert group_sizes == [masks.count(0), masks.count(1)]
+        assert out["output"].isfinite().all() and out["cls_effective_k"].shape == (n,)
+        assert out["rec_effective_k"].shape == (masks.count(0) + masks.count(1),)
+        for metric in ("rec_effective_k", "cls_effective_k"):
+            assert out[metric].isfinite().all()
+        preds = out.pop("missing_prediction")
+        assert preds["text"].shape == (masks.count(0), 4, 16)
+        assert preds["image"].shape == (masks.count(1), 5, 16)
+        compute_loss(torch.arange(n) % 2, "hatememes", **out).backward()
+        for state, gen in enumerate((model.generator_t, model.generator_i)):
+            if state not in masks:
+                # 空组应与稠密掩码实现一样得到零梯度，而非 None。
+                assert all(p.grad is not None and not p.grad.count_nonzero() for p in gen.parameters())
+        grads = [p.grad for p in model.roles.parameters()]
+        assert all(g is not None and g.isfinite().all() for g in grads)
+        assert any(g.abs().sum() > 0 for g in grads)
+
+    for hook in hooks:
+        hook.remove()
+    print("PASS both: reconstruction groups, forward/backward, effective K")
+
+    # 两路标签故意相反，若误用了 i2i 标签或串行排名对齐，均值断言会失败。
+    dual = build(complete_label_source="dual_fusion").eval()
+    torch.nn.init.zeros_(dual.roles.label_q.weight)
+    torch.nn.init.zeros_(dual.roles.label_q.bias)
+    args["r_l_list"] = torch.zeros(n, 3, dtype=torch.long)
+    full = mask == 2
+    c = int(full.sum())
+    extras = dict(paired_text_mean=torch.randn(c, 3, 16), t2t_labels=torch.ones(c, 3).long(),
+                  t2t_image_mean=torch.randn(c, 3, 16), t2t_text_mean=torch.randn(c, 3, 16),
+                  label_id_groups=torch.tensor([[0, 1, 2, 3, 4, 5]] * c))
+    prompts = []
+    hook = dual.classifier.register_forward_pre_hook(lambda _, x: prompts.append(x[0][:, -16:]))
+    out = dual(**args, **extras)
+    hook.remove()
+    expected = dual.label_enhanced[0].expand(n, -1).clone()
+    expected[full] = dual.label_enhanced.mean(0)
+    torch.testing.assert_close(prompts[0], expected)
+    torch.testing.assert_close(out["cls_effective_k"], 3. + 3. * full.float())
+    assert torch.equal(out["cls_mixed_labels"], full)
+    out["output"].sum().backward()
+    print("PASS complete dual fusion: 50/50 prompts, missing rows, effective K")
+
+    # 使用标签不一致的邻居，确认分类损失能传回 FiLM；零初始化不能改变消融起点。
+    args["r_l_list"] = torch.tensor([[0, 1, 0]] * n)
+    extras["t2t_labels"] = torch.tensor([[1, 0, 1]] * c)
+    for source in ("i2i", "dual_fusion"):
+        ref = build(complete_label_source=source)
+        film = build(complete_label_source=source, cross_role_state_film=True)
+        pairs = extras if source == "dual_fusion" else {"paired_text_mean": extras["paired_text_mean"]}
+        torch.manual_seed(123)
+        with torch.no_grad():
+            expected = ref(**args, **pairs)
+        torch.manual_seed(123)
+        actual = film(**args, **pairs)
+        for key in ("output", "cls_effective_k", "rec_effective_k"):
+            torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
+        compute_loss(torch.arange(n) % 2, "hatememes", **actual).backward()
+        grad = film.roles.state_film.grad
+        assert grad is not None and grad.isfinite().all()
+        assert grad.abs().sum(1).nonzero().flatten().tolist() == [0, 1, 2]
+    print("PASS post-fuse FiLM: initial identity and state gradients for i2i/dual_fusion")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--state-film", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--offline", action="store_true", help="Run lightweight RDNW regression checks")
+    if parser.parse_args().offline:
+        check_offline()
+        raise SystemExit(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(2026)
     collator = Collator(128)
     for mode, roles in (("both", False), ("both", True), ("text", True), ("image", True)):
-        check(mode, roles, device, collator, state_film=args.state_film)
+        check(mode, roles, device, collator)

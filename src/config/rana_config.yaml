@@ -1,0 +1,47 @@
+# one modality missing: 0 missing, 1 not missing
+# two modality missing: 0 text missing, 1 image missing, 2 not missing
+
+model_para:
+  model_name: "redeem"
+  backbone: "vilt"
+  vilt_weights: "dandelin/vilt-b32-mlm"
+  prompt_pos: 0
+  prompt_len: 2
+  dropout_rate: 0.2
+  # RANA / Cross-Role Evidence parameters (verified optimal unified config)
+  cross_role: true
+  cross_role_attn_temp: 1.0             # 固定温度余弦注意力（null 保留缩放点积）
+  cross_role_state_film: true           # 在 fuse 后、残差 FFN 前按三种缺失状态做 FiLM 调制
+  complete_label_source: "dual_fusion"  # "i2i" 或 "dual_fusion"（完整行等权融合 i2i 与 t2t 标签）
+  cross_role_dropout: 0.5               # 仅用于标签证据融合 FFN；设为 0 可关闭
+  cross_role_weight_smooth: 0.0         # 邻居注意力均匀残差平滑 [0, 1)；开启余弦注意力后默认 0.0
+
+
+data_para:
+  dataset_name: "hatememes" # "hatememes", "mmimdb", "food101"
+  missing_type: "both"      # "both", "text", "image"
+  missing_rate: 0.7
+  max_text_len: 128
+  max_image_len: 145
+  k: 5
+
+
+optim_para:
+  name: "AdamW"
+  lr: 0.001
+  weight_decay: 0.00005
+  roles_lr_scale: 0.1                   # roles.* 独立学习率缩放（1.0 沿用全局 lr）
+  roles_weight_decay: 0.05              # roles.* 独立权重衰减（null 沿用全局 weight_decay）
+  use_warmup: True
+  warmup_rate: 0.1
+
+
+clean_reconstruction: true
+device: "cuda:0"
+seed: 2024
+epochs: 20
+batch_size: 64
+num_workers: 16
+patience: 10
+save_path: "checkpoints/hatememes"
+regenerate_missing_table: false

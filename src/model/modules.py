@@ -16,8 +16,10 @@ def effective_k(weights):
 
 class CrossRoleEvidence(nn.Module):
     """判别侧的邻居聚合；重建侧仍由原生 MACRouter 和 CMoE 负责。"""
-    def __init__(self, dim, hidden=128, dropout=0.0, state_film=False):
+    def __init__(self, dim, hidden=128, dropout=0.0, state_film=False, weight_smooth=0.0, attn_temp=None):
         super().__init__()
+        self.weight_smooth = float(weight_smooth)
+        self.attn_temp = None if attn_temp is None else float(attn_temp)
         self.fuse = nn.Linear(dim * 2, hidden)
         self.ffn = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, 2 * hidden),
                                  nn.GELU(), nn.Linear(2 * hidden, hidden))
@@ -25,24 +27,37 @@ class CrossRoleEvidence(nn.Module):
         self.ffn_dropout = nn.Dropout(dropout)
         self.label_q = nn.Linear(hidden, hidden)
         self.label_k = nn.Linear(hidden, hidden)
-        # 每行分别存 gamma 和 beta；零初始化不消耗随机数，也不改变初始特征。
+        # 每个状态一组 gamma、beta；零初始化不消耗随机数，初始映射为恒等。
         self.state_film = nn.Parameter(torch.zeros(3, 2 * hidden)) if state_film else None
 
     def joint(self, image, text, state=None):
         x = self.fuse(torch.cat((image, text), dim=-1))
         if self.state_film is not None:
             if state is None:
-                raise ValueError("State-conditioned fusion requires a modality state.")
+                raise ValueError("FiLM requires a modality state.")
             gamma, beta = self.state_film[state].chunk(2, dim=-1)
             x = x * (1 + gamma) + beta
         # 只正则化融合 FFN 的更新量，保留残差直连和标签权重的归一性。
         return self.norm(x + self.ffn_dropout(self.ffn(x)))
 
-    def label_prompt(self, image, text, neighbor_image, neighbor_text, label_values, query_state=None):
+    def neighbor_weights(self, image, text, neighbor_image, neighbor_text, query_state=None):
         q = self.label_q(self.joint(image, text, query_state))[:, None]
-        # 检索邻居有配对图文，所有 key 共享完整状态，而非继承 query 的缺失状态。
+        # i2i 和 t2t 的 key 都来自完整配对样本。
         k = self.label_k(self.joint(neighbor_image, neighbor_text, state=2))
-        weights = (q @ k.transpose(1, 2) * q.size(-1) ** -0.5).softmax(-1)
+        if self.attn_temp is None:
+            w = (q @ k.transpose(1, 2) * q.size(-1) ** -0.5).softmax(-1)
+        else:
+            # 仅用方向比较邻居，固定温度控制软分布的尖锐程度。
+            q = F.normalize(q, dim=-1)
+            k = F.normalize(k, dim=-1)
+            w = ((q @ k.transpose(1, 2)) / self.attn_temp).softmax(-1)
+        if self.weight_smooth > 0:
+            # 仅在本路已选邻居之间混入均匀权重，不改变检索或重建路由。
+            w = (1.0 - self.weight_smooth) * w + self.weight_smooth / w.size(-1)
+        return w
+
+    def label_prompt(self, image, text, neighbor_image, neighbor_text, label_values, query_state=None):
+        weights = self.neighbor_weights(image, text, neighbor_image, neighbor_text, query_state)
         # V 直接使用邻居类别嵌入；不做投影，也不额外叠加等权标签。
         return weights @ label_values, effective_k(weights.squeeze(1))
 
@@ -53,10 +68,9 @@ class MACRouter(nn.Module):
         self.linear_ret = nn.Linear(hs, hs)
 
     def forward(self, rem_fea, ret_fea, **kwargs):
-        rem_fea = self.linear_rem(rem_fea)
-        ret_fea = self.linear_ret(ret_fea)
-        avg_rem_fea = rem_fea.mean(dim=1)
-        avg_ret_fea = ret_fea.mean(dim=2)
+        # 线性投影与 token 均值可交换；保留 K 维以及专家所需的完整序列。
+        avg_rem_fea = self.linear_rem(rem_fea.mean(dim=1))
+        avg_ret_fea = self.linear_ret(ret_fea.mean(dim=2))
         routing_score = torch.matmul(avg_rem_fea.unsqueeze(1), avg_ret_fea.transpose(2,1))
         return nn.Softmax(dim=1)(routing_score.squeeze(1))
 
@@ -81,7 +95,6 @@ class CMoEGenerator(nn.Module):
             expert_outs.append(self.experts[k](ret_fea[:, k]))  # [B, S, hs]
         expert_outs = torch.stack(expert_outs, dim=1)  # [B, K, S, hs]
         gen_fea = torch.einsum('bksd,bk->bsd', expert_outs, routing_score)
-        print(gen_fea.size())
         if return_effective_k:
             return gen_fea, effective_k(routing_score)
         return gen_fea

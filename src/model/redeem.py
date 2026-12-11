@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 import torch.nn.functional as F
-from .modules import CMoEGenerator, SAIMPrompter, CrossRoleEvidence, token_mean
+from .modules import CMoEGenerator, SAIMPrompter, CrossRoleEvidence, effective_k, token_mean
 from .vilt import ViltModel
 
 
@@ -32,6 +32,24 @@ class redeem(torch.nn.Module):
                  recon=True,
                  **kargs):
         super(redeem, self).__init__()
+        self.cross_role = kargs.get("cross_role", False)
+        temp = kargs.get("cross_role_attn_temp")
+        self.attn_temp = None if temp is None else float(temp)
+        if self.attn_temp is not None and not (self.attn_temp > 0 and self.cross_role):
+            raise ValueError("cross_role_attn_temp requires a positive temperature and cross_role=true.")
+        self.weight_smooth = float(kargs.get("cross_role_weight_smooth", 0.0))
+        if not 0.0 <= self.weight_smooth < 1.0:
+            raise ValueError("cross_role_weight_smooth must be in [0, 1).")
+        if self.weight_smooth > 0 and not self.cross_role:
+            raise ValueError("cross_role_weight_smooth > 0 requires cross_role=true.")
+        self.use_state_film = kargs.get("cross_role_state_film", False)
+        if self.use_state_film and not self.cross_role:
+            raise ValueError("cross_role_state_film requires cross_role=true.")
+        self.complete_label_source = kargs.get("complete_label_source", "i2i")
+        if self.complete_label_source not in ("i2i", "dual_fusion"):
+            raise ValueError("complete_label_source must be i2i or dual_fusion.")
+        if self.complete_label_source == "dual_fusion" and not self.cross_role:
+            raise ValueError("dual_fusion requires cross_role=true.")
         self.device = device
         self.max_text_len = max_text_len
         self.max_image_len = max_image_len
@@ -58,12 +76,12 @@ class redeem(torch.nn.Module):
 
         # define the filter for completion of missing information
         if missing_type == "text":
-            self.generator = CMoEGenerator(k=k)
+            self.generator = CMoEGenerator(k=k, hs=hs)
         elif missing_type == "image":
-            self.generator = CMoEGenerator(k=k)
+            self.generator = CMoEGenerator(k=k, hs=hs)
         elif missing_type == "both":
-            self.generator_t = CMoEGenerator(k=k)
-            self.generator_i = CMoEGenerator(k=k)
+            self.generator_t = CMoEGenerator(k=k, hs=hs)
+            self.generator_i = CMoEGenerator(k=k, hs=hs)
 
         # define the SAIMPrompter prompt
         self.prompter = SAIMPrompter(prompt_len=prompt_len, dim=hs)
@@ -77,11 +95,26 @@ class redeem(torch.nn.Module):
             )
         self.classifier.apply(init_weights)
         self.roles = None
-        if kargs.get("cross_role", False):
-            if dataset_name != "hatememes" or missing_type not in ("text", "image", "both"):
-                raise ValueError("cross_role supports HateMemes text, image and both runs.")
-            self.roles = CrossRoleEvidence(hs, dropout=kargs.get("cross_role_dropout", 0.0),
-                                           state_film=kargs.get("cross_role_state_film", False))
+        if self.cross_role:
+            if dataset_name not in ("hatememes", "mmimdb", "food101") or missing_type not in ("text", "image", "both"):
+                raise ValueError("Unsupported cross-role dataset or missing type.")
+            head_kwargs = dict(dropout=kargs.get("cross_role_dropout", 0.0),
+                               state_film=self.use_state_film, weight_smooth=self.weight_smooth, attn_temp=self.attn_temp)
+            self.roles = CrossRoleEvidence(hs, **head_kwargs)
+
+    def _neighbor_labels(self, labels):
+        if self.dataset_name == "mmimdb":
+            # 多标签邻居使用类别嵌入之和，不按正标签数归一化。
+            return labels.to(self.label_enhanced.dtype) @ self.label_enhanced
+        return self.label_enhanced[labels]
+
+    def _label_weights(self, features, text_missing, image_missing):
+        state = None
+        if self.use_state_film:
+            # 使用已解码的掩码，而非原始 missing_mask，统一单缺失与 both 的编码。
+            state = torch.full_like(text_missing, 2, dtype=torch.long)
+            state.masked_fill_(text_missing, 0).masked_fill_(image_missing, 1)
+        return self.roles.neighbor_weights(*features, query_state=state)
 
     def freeze(self):
         for param in self.embedding_layer.parameters():
@@ -102,7 +135,8 @@ class redeem(torch.nn.Module):
                 r_l_list: torch.Tensor,
                 missing_mask: torch.Tensor,
                 image_token_type_idx=1, return_missing_prediction=False,
-                neighbor_text_mask=None, paired_text_mean=None):
+                neighbor_text_mask=None, paired_text_mean=None, t2t_text_mean=None,
+                t2t_image_mean=None, t2t_labels=None, label_id_groups=None):
         embedding, attention_mask = self.embedding_layer(input_ids=input_ids,
                                                          attention_mask=attention_mask,
                                                          token_type_ids=token_type_ids,
@@ -143,64 +177,62 @@ class redeem(torch.nn.Module):
                 recon_loss = recon_loss.mean()
 
         elif self.missing_type == "both":
-            padding_t = self.generator_t(image_emb, r_t_list, return_effective_k=self.roles is not None)
-            padding_i = self.generator_i(text_emb, r_i_list, return_effective_k=self.roles is not None)
-            if self.roles is not None:
+            ti = text_missing.nonzero(as_tuple=True)[0]
+            ii = image_missing.nonzero(as_tuple=True)[0]
+            # 空组仍传零行张量，保留 AdamW 所需的零梯度，而不计算无关样本。
+            padding_t = self.generator_t(image_emb.index_select(0, ti), r_t_list.index_select(0, ti),
+                                         return_effective_k=self.cross_role)
+            padding_i = self.generator_i(text_emb.index_select(0, ii), r_i_list.index_select(0, ii),
+                                         return_effective_k=self.cross_role)
+            if self.cross_role:
                 padding_t, k_t = padding_t
                 padding_i, k_i = padding_i
                 # 每行只取实际补全方向的路由权重，完整行在统计时排除。
-                rec_effective_k = torch.where(text_missing, k_t, k_i)
-            missing_mask_t = (~text_missing).long().view(-1, 1, 1)
-            missing_mask_i = (~image_missing).long().view(-1, 1, 1)
-            text_emb = text_emb * missing_mask_t + padding_t * (1-missing_mask_t)
-            image_emb = image_emb * missing_mask_i + padding_i * (1-missing_mask_i)
+                rec_effective_k = k_t.new_zeros(text_emb.shape[0])
+                rec_effective_k.index_copy_(0, ti, k_t).index_copy_(0, ii, k_i)
+            text_emb = text_emb.index_copy(0, ti, padding_t.to(text_emb.dtype))
+            image_emb = image_emb.index_copy(0, ii, padding_i.to(image_emb.dtype))
             if self.recon:
-                # Only compute reconstruction loss for missing positions
-                mask = (1-missing_mask_t)
-                recon_loss_t = F.mse_loss(text_emb, padding_t, reduction='none')
-                recon_loss_t = recon_loss_t * mask
-                recon_loss_t = recon_loss_t.mean()
-                mask = (1-missing_mask_i)
-                recon_loss_i = F.mse_loss(image_emb, padding_i, reduction='none')
-                recon_loss_i = recon_loss_i * mask
-                recon_loss_i = recon_loss_i.mean()
+                # 保留旧分支按整批元素数归一化的语义；clean MSE 仍由 trainer 计算。
+                recon_loss_t = F.mse_loss(text_emb.index_select(0, ti), padding_t, reduction="sum") / text_emb.numel()
+                recon_loss_i = F.mse_loss(image_emb.index_select(0, ii), padding_i, reduction="sum") / image_emb.numel()
                 recon_loss = recon_loss_t + recon_loss_i
 
         i_prompt = self.prompter(r_t_list, r_i_list)
         t_prompt = self.prompter(r_i_list, r_t_list)
 
-        if self.dataset_name == "hatememes" or self.dataset_name == "food101":
-            label_emb = self.label_enhanced[r_l_list]
-            label_cls = self.label_enhanced
-            if self.roles is not None:
-                text_mask = attention_mask[:, :self.max_text_len].bool()
-                image_mask = attention_mask[:, self.max_text_len:].bool()
-                # 恢复侧使用全部生成槽；真实缺失文本的有效长度不能进入预测分支。
-                tm = text_mask | text_missing[:, None]
-                im = image_mask | image_missing[:, None]
-                nt = token_mean(r_t_list, neighbor_text_mask)
-                if paired_text_mean is not None:
-                    idx = (~(text_missing | image_missing)).nonzero(as_tuple=True)[0]
-                    nt = nt.index_copy(0, idx, paired_text_mean)
-                # 单模态缺失表的 1 是完整，不能直接当作 FiLM 的缺图状态。
-                state = None
-                if self.roles.state_film is not None:
-                    state = torch.full_like(missing_mask, 2, dtype=torch.long)
-                    state.masked_fill_(text_missing, 0).masked_fill_(image_missing, 1)
-                label_emb, cls_effective_k = self.roles.label_prompt(
-                    token_mean(image_emb, im), token_mean(text_emb, tm), token_mean(r_i_list), nt,
-                    label_emb, query_state=state)
-            else:
-                label_emb = torch.mean(label_emb, dim=1)
-            label_emb = label_emb.view(-1, 1, self.hs)
-
-        # mmimdb is a multi-label classification task, need some special treatment
-        elif self.dataset_name == "mmimdb":
-            label_tmp = self.label_enhanced.repeat(r_l_list.shape[0], 1, 1)
-            label_cls = self.label_enhanced
-            label_emb = torch.matmul(r_l_list.float(), label_tmp)
+        label_cls = self.label_enhanced
+        label_emb = self._neighbor_labels(r_l_list)
+        if self.cross_role:
+            text_mask = attention_mask[:, :self.max_text_len].bool()
+            image_mask = attention_mask[:, self.max_text_len:].bool()
+            # 恢复侧使用全部生成槽；真实缺失文本的有效长度不能进入预测分支。
+            tm = text_mask | text_missing[:, None]
+            im = image_mask | image_missing[:, None]
+            nt = token_mean(r_t_list, neighbor_text_mask)
+            if paired_text_mean is not None or self.complete_label_source == "dual_fusion":
+                idx = (~(text_missing | image_missing)).nonzero(as_tuple=True)[0]
+            if paired_text_mean is not None:
+                nt = nt.index_copy(0, idx, paired_text_mean)
+            features = (token_mean(image_emb, im), token_mean(text_emb, tm), token_mean(r_i_list), nt)
+            w = self._label_weights(features, text_missing, image_missing)
+            label_emb = w @ label_emb
+            cls_effective_k = effective_k(w.squeeze(1))
+            if self.complete_label_source == "dual_fusion" and idx.numel():
+                if any(x is None for x in (paired_text_mean, t2t_image_mean, t2t_text_mean,
+                                           t2t_labels, label_id_groups)):
+                    raise ValueError("dual_fusion needs paired complete-row features, labels and neighbor IDs.")
+                # 复用同一判别头策略，但各路在自己的 K 个邻居上独立归一化。
+                second = (features[0][idx], features[1][idx], t2t_image_mean, t2t_text_mean)
+                wt = self._label_weights(second, text_missing[idx], image_missing[idx])
+                fused = 0.5 * (label_emb[idx] + wt @ self._neighbor_labels(t2t_labels))
+                label_emb = label_emb.index_copy(0, idx, fused)
+                mass = 0.5 * torch.cat((w[idx, 0], wt[:, 0]), dim=1).detach().float()
+                merged = torch.zeros_like(mass).scatter_add_(1, label_id_groups, mass)
+                cls_effective_k = cls_effective_k.index_copy(0, idx, effective_k(merged))
+        else:
             label_emb = torch.mean(label_emb, dim=1)
-            label_emb = label_emb.view(-1, 1, self.hs)
+        label_emb = label_emb.view(-1, 1, self.hs)
 
         output = torch.cat([text_emb, image_emb], dim=1)
         for i, layer_module in enumerate(self.encoder_layer):
@@ -233,10 +265,14 @@ class redeem(torch.nn.Module):
         if return_missing_prediction:
             result["missing_prediction"] = {}
             if self.missing_type in ("both", "text"):
-                result["missing_prediction"]["text"] = (padding_t if self.missing_type == "both" else padding)[text_missing]
+                result["missing_prediction"]["text"] = padding_t if self.missing_type == "both" else padding[text_missing]
             if self.missing_type in ("both", "image"):
-                result["missing_prediction"]["image"] = (padding_i if self.missing_type == "both" else padding)[image_missing]
-        if self.roles is not None:
+                result["missing_prediction"]["image"] = padding_i if self.missing_type == "both" else padding[image_missing]
+        if self.cross_role:
             result["cls_effective_k"] = cls_effective_k
+            if self.complete_label_source == "dual_fusion" and idx.numel():
+                mixed = (r_l_list != r_l_list[:, :1]).flatten(1).any(1)
+                mixed[idx] |= (t2t_labels != r_l_list[idx, :1]).flatten(1).any(1)
+                result["cls_mixed_labels"] = mixed
             result["rec_effective_k"] = rec_effective_k[text_missing | image_missing]
         return result

@@ -1,9 +1,0 @@
-defaults:
-  - hatememes_clean_mse
-  - _self_
-
-model_para:
-  cross_role: true
-  cross_role_state_film: false  # false 保留原 RDNW；true 启用三状态融合调制
-  cross_role_dropout: 0.2  # 仅用于标签证据融合 FFN；设为 0 可复现无 dropout 版本
-save_path: checkpoints/hatememes_cross_role
