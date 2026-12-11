@@ -1,5 +1,6 @@
 """从 REDEEM 根目录运行：PYTHONPATH=src python src/scripts/smoke_hatememes_both.py"""
 import argparse
+from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
@@ -117,14 +118,6 @@ def check_offline():
         else:
             raise AssertionError("Invalid optimizer configuration accepted")
     print("PASS roles optimizer: single-group compatibility, membership, decay, scaled LR schedule")
-    for invalid in (dict(cross_role_weight_smooth=-.1), dict(cross_role_weight_smooth=1.),
-                    dict(cross_role_weight_smooth=.3, cross_role=False)):
-        try:
-            build(**invalid)
-        except ValueError as exc:
-            assert "cross_role_weight_smooth" in str(exc)
-        else:
-            raise AssertionError("Invalid smoothing configuration accepted")
 
     features = [torch.randn(4, 16), torch.randn(4, 16), torch.randn(4, 5, 16), torch.randn(4, 5, 16)]
     ref = default.eval().roles
@@ -143,28 +136,15 @@ def check_offline():
     unit_q = torch.nn.functional.normalize(q, dim=-1)
     unit_k = torch.nn.functional.normalize(k, dim=-1)
     cosine = ((unit_q @ unit_k.transpose(1, 2)) / .5).softmax(-1)
-    for smooth in (0., .3):
-        cosine_head = build(cross_role_attn_temp=.5, cross_role_weight_smooth=smooth).eval().roles
-        cosine_head.load_state_dict(ref.state_dict(), strict=True)
-        w = cosine_head.neighbor_weights(*features)
-        expected = cosine if not smooth else (1. - smooth) * cosine + smooth / w.size(-1)
-        torch.testing.assert_close(w, expected, rtol=0, atol=0)
-        w[..., 0].sum().backward()
-        for projection in (cosine_head.label_q, cosine_head.label_k):
-            grad = projection.weight.grad
-            assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
-    print("PASS cosine attention: exact reference, temperature guards, smoothing and gradients")
-    head = build(cross_role_weight_smooth=.3).eval().roles
+    head = build(cross_role_attn_temp=.5).eval().roles
     head.load_state_dict(ref.state_dict(), strict=True)
     w = head.neighbor_weights(*features)
-    torch.testing.assert_close(w, .7 * original + .3 / 5)
-    torch.testing.assert_close(w.sum(-1), torch.ones_like(w[..., 0]))
-    assert (w >= .3 / 5).all()
+    torch.testing.assert_close(w, cosine, rtol=0, atol=0)
     w[..., 0].sum().backward()
     for projection in (head.label_q, head.label_k):
         grad = projection.weight.grad
         assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
-    print("PASS weight smoothing: zero identity, normalization, floor, gradients, config guards")
+    print("PASS cosine attention: exact reference, temperature guards and gradients")
 
     model = build()
     group_sizes = []
@@ -210,8 +190,7 @@ def check_offline():
     full = mask == 2
     c = int(full.sum())
     extras = dict(paired_text_mean=torch.randn(c, 3, 16), t2t_labels=torch.ones(c, 3).long(),
-                  t2t_image_mean=torch.randn(c, 3, 16), t2t_text_mean=torch.randn(c, 3, 16),
-                  label_id_groups=torch.tensor([[0, 1, 2, 3, 4, 5]] * c))
+                  t2t_image_mean=torch.randn(c, 3, 16), t2t_text_mean=torch.randn(c, 3, 16))
     prompts = []
     hook = dual.classifier.register_forward_pre_hook(lambda _, x: prompts.append(x[0][:, -16:]))
     out = dual(**args, **extras)
@@ -219,10 +198,32 @@ def check_offline():
     expected = dual.label_enhanced[0].expand(n, -1).clone()
     expected[full] = dual.label_enhanced.mean(0)
     torch.testing.assert_close(prompts[0], expected)
-    torch.testing.assert_close(out["cls_effective_k"], 3. + 3. * full.float())
+    torch.testing.assert_close(out["cls_effective_k"], torch.full((n,), 3.))
     assert torch.equal(out["cls_mixed_labels"], full)
     out["output"].sum().backward()
+    # 两路有效 K 分别为 3 和 1 时，完整行应为 2，缺失行仍为 3。
+    routes = [torch.full((n, 1, 3), 1/3), torch.tensor([[[1., 0., 0.]]]).expand(c, -1, -1)]
+    with patch.object(dual, "_label_weights", side_effect=routes):
+        out = dual(**args, **extras)
+    torch.testing.assert_close(out["cls_effective_k"], 3. - full.float())
+    assert torch.equal(out["evidence_missing_mask"], ~full)
     print("PASS complete dual fusion: 50/50 prompts, missing rows, effective K")
+
+    # 不等大的 batch 和样本组：缺失组 (1+1+4)/3=2，完整组 9，总值 5.5。
+    stats, logger = NeighborStats(), Mock()
+    for mask_values, ks in (([True, True], [1., 1.]), ([False, True], [9., 4.])):
+        missing, cls = torch.tensor(mask_values), torch.tensor(ks)
+        stats.update(dict(evidence_missing_mask=missing, cls_effective_k=cls, rec_effective_k=cls[missing]),
+                     dict(r_l_list=torch.tensor([[0, 1], [1, 0]])))
+        stats.log(logger, "test")
+        message = logger.info.call_args.args[0]
+        if all(mask_values):
+            assert "cls_effective_k=1.000" in message and "cls_effective_k_complete=N/A" in message
+    for field in ("cls_effective_k=5.500", "cls_effective_k_missing=2.000 (n=3)",
+                  "cls_effective_k_complete=9.000 (n=1)", "cls_effective_k_mixed_labels=5.500",
+                  "rec_effective_k_missing=2.000 (n=3)"):
+        assert field in message
+    print("PASS effective K: separate split-wide group means, empty group and balanced total")
 
     # 使用标签不一致的邻居，确认分类损失能传回 FiLM；零初始化不能改变消融起点。
     args["r_l_list"] = torch.tensor([[0, 1, 0]] * n)

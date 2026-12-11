@@ -53,9 +53,12 @@ class NeighborStats:
         mixed = preds.get("cls_mixed_labels")
         if mixed is None:
             mixed = (labels != labels[:, :1]).flatten(1).any(dim=1)
-        # 分别统计所有标签提示、邻居标签不一致的提示，以及实际参与重建的缺失行。
-        batch = torch.stack((cls.sum(), cls.new_tensor(cls.numel()), (cls * mixed).sum(),
-                             mixed.sum(), rec.sum(), rec.new_tensor(rec.numel())))
+        # 累加各组的和与计数，等整个 split 结束后再等权平均，避免受 batch 组成影响。
+        missing = preds["evidence_missing_mask"]
+        totals = []
+        for mask in (missing, ~missing, missing & mixed, ~missing & mixed):
+            totals.extend(((cls * mask).sum(dtype=torch.float64), mask.sum()))
+        batch = torch.stack((*totals, rec.sum(dtype=torch.float64), rec.new_tensor(rec.numel())))
         if self.totals is None:
             self.totals = batch
         else:
@@ -65,11 +68,18 @@ class NeighborStats:
         if self.totals is None:
             return
         values = self.totals.tolist()
-        fields = []
-        for key, total, count in zip(("cls_effective_k", "cls_effective_k_mixed_labels",
-                                      "rec_effective_k_missing"), values[::2], values[1::2]):
-            mean = f"{total / count:.3f}" if count else "N/A"
-            fields.append(f"{key}={mean} (n={int(count)})")
+        groups = list(zip(values[::2], values[1::2]))
+        def field(key, *groups):
+            means = [total / count for total, count in groups if count]
+            mean = f"{sum(means) / len(means):.3f}" if means else "N/A"
+            return f"{key}={mean} (n={int(sum(count for _, count in groups))})"
+
+        missing, complete, mixed_missing, mixed_complete, rec = groups
+        fields = [field("cls_effective_k", missing, complete),
+                  field("cls_effective_k_missing", missing),
+                  field("cls_effective_k_complete", complete),
+                  field("cls_effective_k_mixed_labels", mixed_missing, mixed_complete),
+                  field("rec_effective_k_missing", rec)]
         logger.info(f"{split}: " + ", ".join(fields))
 
 

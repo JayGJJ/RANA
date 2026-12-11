@@ -464,8 +464,8 @@ class Collator:
                     tm = tm.reshape(len(rows), -1, self.max_text_len, 1)
                     supervision["t2t_text_mean"] = (r_t_list[complete] * tm).sum(2) / tm.sum(2).clamp_min(1)
                     supervision["t2t_image_mean"] = torch.from_numpy(np.stack([r["t2t_image_mean"] for r in rows]))
-                    for key in ("t2t_labels", "label_id_groups"):
-                        supervision[key] = torch.as_tensor(np.asarray([r[key] for r in rows]), dtype=torch.long)
+                    supervision["t2t_labels"] = torch.as_tensor(
+                        np.asarray([r["t2t_labels"] for r in rows]), dtype=torch.long)
         if "clean_target" in batch[0]:
             # 文本与图像序列长度不同；各组内保留原 batch 顺序以对齐预测。
             for modality in ("text", "image"):
@@ -554,7 +554,6 @@ def print_init_msg(logger, cfg):
         logger.info(f"cross_role_attn_temp: {cfg.model_para.get('cross_role_attn_temp')}")
         logger.info(f"roles_lr_scale: {cfg.optim_para.get('roles_lr_scale', 1.0)}, "
                     f"roles_weight_decay: {cfg.optim_para.get('roles_weight_decay')}")
-        logger.info(f"Cross-role weight smoothing: {cfg.model_para.get('cross_role_weight_smooth', 0.0)}")
         logger.info(f"Cross-role state FiLM: {cfg.model_para.get('cross_role_state_film', False)}")
         logger.info(f"Complete label source: {cfg.model_para.get('complete_label_source', 'i2i')}")
     logger.info("Training Starts!")

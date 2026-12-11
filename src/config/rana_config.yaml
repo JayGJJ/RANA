@@ -14,7 +14,6 @@ model_para:
   cross_role_state_film: true           # 在 fuse 后、残差 FFN 前按三种缺失状态做 FiLM 调制
   complete_label_source: "dual_fusion"  # "i2i" 或 "dual_fusion"（完整行等权融合 i2i 与 t2t 标签）
   cross_role_dropout: 0.5               # 仅用于标签证据融合 FFN；设为 0 可关闭
-  cross_role_weight_smooth: 0.0         # 邻居注意力均匀残差平滑 [0, 1)；开启余弦注意力后默认 0.0
 
 
 data_para:

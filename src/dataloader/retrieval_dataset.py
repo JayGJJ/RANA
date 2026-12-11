@@ -91,10 +91,6 @@ class RetrievalDataset(torch.utils.data.Dataset):
                     sample["t2t_image_mean"] = np.stack([
                         np.load(f"{self.bank}/image/{i}.npy").mean(0, dtype=np.float32)
                         for i in tids])
-                    # 同 ID 跨路出现时，有效邻居数应合并它的两份权重。
-                    all_ids = list(ids) + list(tids)
-                    groups = {item: j for j, item in enumerate(dict.fromkeys(all_ids))}
-                    sample["label_id_groups"] = [groups[item] for item in all_ids]
         return sample
     def __len__(self):
         return len(self.text_list)

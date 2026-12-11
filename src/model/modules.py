@@ -11,14 +11,13 @@ def token_mean(x, mask=None):
 
 def effective_k(weights):
     # 对每个样本的归一化邻居权重单独计算；仅供日志使用。
-    return weights.detach().float().square().sum(dim=-1).reciprocal()
+    return weights.detach().float().square().sum(dim=-1).reciprocal().clamp(1, weights.size(-1))
 
 
 class CrossRoleEvidence(nn.Module):
     """判别侧的邻居聚合；重建侧仍由原生 MACRouter 和 CMoE 负责。"""
-    def __init__(self, dim, hidden=128, dropout=0.0, state_film=False, weight_smooth=0.0, attn_temp=None):
+    def __init__(self, dim, hidden=128, dropout=0.0, state_film=False, attn_temp=None):
         super().__init__()
-        self.weight_smooth = float(weight_smooth)
         self.attn_temp = None if attn_temp is None else float(attn_temp)
         self.fuse = nn.Linear(dim * 2, hidden)
         self.ffn = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, 2 * hidden),
@@ -51,9 +50,6 @@ class CrossRoleEvidence(nn.Module):
             q = F.normalize(q, dim=-1)
             k = F.normalize(k, dim=-1)
             w = ((q @ k.transpose(1, 2)) / self.attn_temp).softmax(-1)
-        if self.weight_smooth > 0:
-            # 仅在本路已选邻居之间混入均匀权重，不改变检索或重建路由。
-            w = (1.0 - self.weight_smooth) * w + self.weight_smooth / w.size(-1)
         return w
 
     def label_prompt(self, image, text, neighbor_image, neighbor_text, label_values, query_state=None):

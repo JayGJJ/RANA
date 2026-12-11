@@ -37,11 +37,6 @@ class redeem(torch.nn.Module):
         self.attn_temp = None if temp is None else float(temp)
         if self.attn_temp is not None and not (self.attn_temp > 0 and self.cross_role):
             raise ValueError("cross_role_attn_temp requires a positive temperature and cross_role=true.")
-        self.weight_smooth = float(kargs.get("cross_role_weight_smooth", 0.0))
-        if not 0.0 <= self.weight_smooth < 1.0:
-            raise ValueError("cross_role_weight_smooth must be in [0, 1).")
-        if self.weight_smooth > 0 and not self.cross_role:
-            raise ValueError("cross_role_weight_smooth > 0 requires cross_role=true.")
         self.use_state_film = kargs.get("cross_role_state_film", False)
         if self.use_state_film and not self.cross_role:
             raise ValueError("cross_role_state_film requires cross_role=true.")
@@ -99,7 +94,7 @@ class redeem(torch.nn.Module):
             if dataset_name not in ("hatememes", "mmimdb", "food101") or missing_type not in ("text", "image", "both"):
                 raise ValueError("Unsupported cross-role dataset or missing type.")
             head_kwargs = dict(dropout=kargs.get("cross_role_dropout", 0.0),
-                               state_film=self.use_state_film, weight_smooth=self.weight_smooth, attn_temp=self.attn_temp)
+                               state_film=self.use_state_film, attn_temp=self.attn_temp)
             self.roles = CrossRoleEvidence(hs, **head_kwargs)
 
     def _neighbor_labels(self, labels):
@@ -136,7 +131,7 @@ class redeem(torch.nn.Module):
                 missing_mask: torch.Tensor,
                 image_token_type_idx=1, return_missing_prediction=False,
                 neighbor_text_mask=None, paired_text_mean=None, t2t_text_mean=None,
-                t2t_image_mean=None, t2t_labels=None, label_id_groups=None):
+                t2t_image_mean=None, t2t_labels=None):
         embedding, attention_mask = self.embedding_layer(input_ids=input_ids,
                                                          attention_mask=attention_mask,
                                                          token_type_ids=token_type_ids,
@@ -220,16 +215,16 @@ class redeem(torch.nn.Module):
             cls_effective_k = effective_k(w.squeeze(1))
             if self.complete_label_source == "dual_fusion" and idx.numel():
                 if any(x is None for x in (paired_text_mean, t2t_image_mean, t2t_text_mean,
-                                           t2t_labels, label_id_groups)):
-                    raise ValueError("dual_fusion needs paired complete-row features, labels and neighbor IDs.")
+                                           t2t_labels)):
+                    raise ValueError("dual_fusion needs paired complete-row features and labels.")
                 # 复用同一判别头策略，但各路在自己的 K 个邻居上独立归一化。
                 second = (features[0][idx], features[1][idx], t2t_image_mean, t2t_text_mean)
                 wt = self._label_weights(second, text_missing[idx], image_missing[idx])
                 fused = 0.5 * (label_emb[idx] + wt @ self._neighbor_labels(t2t_labels))
                 label_emb = label_emb.index_copy(0, idx, fused)
-                mass = 0.5 * torch.cat((w[idx, 0], wt[:, 0]), dim=1).detach().float()
-                merged = torch.zeros_like(mass).scatter_add_(1, label_id_groups, mass)
-                cls_effective_k = cls_effective_k.index_copy(0, idx, effective_k(merged))
+                # 统计每路在 K 个候选内的集中程度，不把两路当作一个 2K 邻域。
+                complete_k = 0.5 * (cls_effective_k[idx] + effective_k(wt.squeeze(1)))
+                cls_effective_k = cls_effective_k.index_copy(0, idx, complete_k)
         else:
             label_emb = torch.mean(label_emb, dim=1)
         label_emb = label_emb.view(-1, 1, self.hs)
@@ -270,9 +265,10 @@ class redeem(torch.nn.Module):
                 result["missing_prediction"]["image"] = padding_i if self.missing_type == "both" else padding[image_missing]
         if self.cross_role:
             result["cls_effective_k"] = cls_effective_k
+            result["evidence_missing_mask"] = text_missing | image_missing
             if self.complete_label_source == "dual_fusion" and idx.numel():
                 mixed = (r_l_list != r_l_list[:, :1]).flatten(1).any(1)
                 mixed[idx] |= (t2t_labels != r_l_list[idx, :1]).flatten(1).any(1)
                 result["cls_mixed_labels"] = mixed
-            result["rec_effective_k"] = rec_effective_k[text_missing | image_missing]
+            result["rec_effective_k"] = rec_effective_k[result["evidence_missing_mask"]]
         return result
