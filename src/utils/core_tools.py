@@ -445,6 +445,9 @@ class Collator:
         r_t_list = torch.from_numpy(np.asarray(r_t_list, dtype=np.float32))
         r_i_list = torch.from_numpy(np.asarray(r_i_list, dtype=np.float32))
         supervision = {}
+        if "image_neighbor_mask" in batch[0]:
+            for key in ("image_neighbor_mask", "text_neighbor_mask"):
+                supervision[key] = torch.tensor([item[key] for item in batch], dtype=torch.bool)
         if "neighbor_texts" in batch[0]:
             texts = [text for item in batch for text in item["neighbor_texts"]]
             masks = self.tokenizer(texts, padding="max_length", truncation=True,
@@ -548,6 +551,8 @@ def print_init_msg(logger, cfg):
     logger.info("Number of Workers: " + f"{cfg.num_workers}")
     logger.info("Missing Rate: " + f"{cfg.data_para.missing_rate}")
     logger.info("Missing Type: " + f"{cfg.data_para.missing_type}")
+    if (cfg.data_para.get("adaptive_k") or {}).get("enabled"):
+        logger.info(f"QANC: max_k={cfg.data_para.k}, {cfg.data_para.adaptive_k}")
     logger.info("Prompt Length: " + f"{cfg.model_para.prompt_len}")
     if cfg.model_para.get("cross_role", False):
         logger.info(f"Cross-role FFN dropout: {cfg.model_para.get('cross_role_dropout', 0.0)}")

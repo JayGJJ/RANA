@@ -209,6 +209,22 @@ def check_offline():
     assert torch.equal(out["evidence_missing_mask"], ~full)
     print("PASS complete dual fusion: 50/50 prompts, missing rows, effective K")
 
+    # 两个完整行分别截短 i2i / t2t，缺失行只走自身可用的一路。
+    im = torch.tensor([[1, 0, 0], [1, 1, 0], [1, 0, 0], [1, 1, 1]], dtype=torch.bool)
+    tm = torch.tensor([[1, 1, 1], [1, 1, 0], [1, 0, 0], [1, 0, 0]], dtype=torch.bool)
+    data = dict(args, **extras, image_neighbor_mask=im, text_neighbor_mask=tm)
+    masks = {"r_i_list": im, "r_t_list": tm, "paired_text_mean": im[full],
+             "t2t_image_mean": tm[full], "t2t_text_mean": tm[full]}
+    for key in masks:
+        data[key] = data[key].detach().requires_grad_()
+    out = dual(**data)
+    torch.testing.assert_close(out["cls_effective_k"], torch.tensor([2., 2., 1., 2.]))
+    out["output"].sum().backward()
+    for key, valid in masks.items():
+        grad = data[key].grad
+        assert grad is not None and grad.isfinite().all() and not grad[~valid].count_nonzero()
+    print("PASS QANC: per-route effective K and zero padding gradients")
+
     # 不等大的 batch 和样本组：缺失组 (1+1+4)/3=2，完整组 9，总值 5.5。
     stats, logger = NeighborStats(), Mock()
     for mask_values, ks in (([True, True], [1., 1.]), ([False, True], [9., 4.])):

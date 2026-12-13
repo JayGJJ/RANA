@@ -17,6 +17,12 @@ data_para:
   max_text_len: 128
   max_image_len: 145
   k: 3
+  # 开启 QANC 后 k 为上限，两个检索通道按各自最高相似度独立选取邻居。
+  adaptive_k:
+    enabled: false
+    min_k: 3
+    similarity_threshold: null
+    relative_threshold: 0.85
 
 
 optim_para:

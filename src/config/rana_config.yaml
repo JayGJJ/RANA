@@ -22,7 +22,20 @@ data_para:
   missing_rate: 0.7
   max_text_len: 128
   max_image_len: 145
-  k: 5
+  k: 9                      # QANA 推荐候选上限（固定 K 小邻域对照可用 k=5 且关闭 adaptive_k）
+  # QANA / QANC 最优参数说明（开启后 k 为上限，各检索通道按自身相似度独立裁剪离群尾部）：
+  # 1) HateMemes（当前默认，含反义混淆样本，需较高 min_k 防止 Top-1 混淆放大）：
+  #    - 推荐最优（K=9, both 5-seed 0.6914±0.0043）：enabled=true, min_k=7, relative_threshold=0.80, similarity_threshold=null
+  #    - 绝对阈值备选（免疫 top1=1.0 混淆膨胀）：enabled=true, min_k=5, relative_threshold=null, similarity_threshold=0.65
+  #    - 单模态缺失（image/text）或小 K（k=5）对照：建议设 enabled=false 使用固定 K
+  # 2) MMIMDb（常规单调衰减语义检索，轻度尾部裁剪最优）：
+  #    - 推荐最优（K=9, both 3-seed 0.5996±0.0039, 三模式均分 0.5986）：enabled=true, min_k=3, relative_threshold=0.88, similarity_threshold=null
+  #    - 注意：使用较小 k（如 k=5）时需同步满足 min_k <= k 或设 enabled=false
+  adaptive_k:
+    enabled: true
+    min_k: 7
+    similarity_threshold: null
+    relative_threshold: 0.80
 
 
 optim_para:

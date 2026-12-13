@@ -3,6 +3,7 @@ import torch.utils.data
 import os
 import pandas as pd
 from PIL import Image
+from adaptive_k import construct_query_adaptive_neighborhood
 
 class RetrievalDataset(torch.utils.data.Dataset):
     bank_splits = ("train", "valid")
@@ -11,7 +12,14 @@ class RetrievalDataset(torch.utils.data.Dataset):
         super().__init__()
         root = os.path.join("dataset", self.dataset_name)
         columns = ["item_id", "text", "label", "i2i_id_list", "t2t_id_list", "i2i_label_list", "t2t_label_list"]
-        dataframe = pd.read_pickle(os.path.join(root, f"{split}.pkl"))[columns]
+        self.adaptive_k = kargs.get("adaptive_k") or {}
+        self.qanc = self.adaptive_k.get("enabled", False)
+        if self.qanc:
+            columns += ["i2i_sims_list", "t2t_sims_list"]
+        dataframe = pd.read_pickle(os.path.join(root, f"{split}.pkl"))
+        if self.qanc and not set(columns[-2:]).issubset(dataframe.columns):
+            raise ValueError(f"QANC requires i2i_sims_list and t2t_sims_list in {root}/{split}.pkl")
+        dataframe = dataframe[columns]
         self.bank = f"dataset/memory_bank/{self.dataset_name}"
         if missing_type == "image" or missing_type == "text":
             missing_table = pd.read_pickle(f"dataset/missing_table/single/{self.dataset_name}/missing_table.pkl")
@@ -37,13 +45,28 @@ class RetrievalDataset(torch.utils.data.Dataset):
         self.i2i_r_l_list_list = dataframe['i2i_label_list'].tolist()
         self.t2t_r_l_list_list = dataframe['t2t_label_list'].tolist()
         self.missing_mask_list = dataframe[f'missing_mask_{int(10 * missing_rate)}'].tolist()
+        if self.qanc:
+            self.scores = {ch: dataframe[f"{ch}_sims_list"].tolist() for ch in ("i2i", "t2t")}
+
+    def _neighbors(self, index, channel):
+        ids, labels = ((self.i2i_list, self.i2i_r_l_list_list) if channel == "i2i"
+                       else (self.t2t_list, self.t2t_r_l_list_list))
+        ids, labels = ids[index], labels[index]
+        if not self.qanc:
+            return ids[:self.k], labels[:self.k], None
+        scores = self.scores[channel][index]
+        if not len(ids) == len(labels) == len(scores):
+            raise ValueError(f"Unaligned {channel} retrieval fields for {self.id_list[index]}")
+        # 兼容仍包含自身的旧检索表：先同步过滤，再按剩余第一名设置相对阈值。
+        keep = [j for j, item in enumerate(ids) if item != self.id_list[index]]
+        sel = construct_query_adaptive_neighborhood(
+            [ids[j] for j in keep], [labels[j] for j in keep], [scores[j] for j in keep],
+            self.k, self.adaptive_k)
+        return sel.ids, sel.labels, sel.mask
 
     def __getitem__(self, index):
-        k = self.k
         text = self.text_list[index]
         image = Image.open(fr'dataset/{self.dataset_name}/image/{self.id_list[index]}.{self.image_extension}').convert("RGB")
-        r_t_list = []
-        r_i_list = []
 
         # 单模态表的 0 表示该模态缺失；both 表为 0 缺文本、1 缺图像、2 完整。
         mask = self.missing_mask_list[index]
@@ -51,22 +74,28 @@ class RetrievalDataset(torch.utils.data.Dataset):
             self.missing_type if mask == 0 else None)
         if missing == "text":
             text = "I love deep learning" * 1024
-        image_ids = self.t2t_list[index] if missing == "image" else self.i2i_list[index]
-        text_ids = self.i2i_list[index] if missing == "text" else self.t2t_list[index]
-        r_l_list = self.t2t_r_l_list_list[index] if missing == "image" else self.i2i_r_l_list_list[index]
-        for i in image_ids[:k]:
-            r_i_list.append(np.load(f"{self.bank}/image/{i}.npy"))
-        for i in text_ids[:k]:
-            r_t_list.append(np.load(f"{self.bank}/text/{i}.npy"))
+        primary = self._neighbors(index, "t2t" if missing == "image" else "i2i")
+        image_ids, r_l_list, image_mask = primary
+        text_ids, text_labels, text_mask = self._neighbors(index, "t2t") if missing is None else primary
+
+        def load_rows(modality, ids, pooled=False):
+            # padding 复用本次加载的数组，不重复读取同一文件。
+            cache = {}
+            for item in dict.fromkeys(ids):
+                value = np.load(f"{self.bank}/{modality}/{item}.npy")
+                cache[item] = value.mean(0, dtype=np.float32) if pooled else value
+            return [cache[item] for item in ids]
         sample = {
             "image": image,
             "text": text,
             "label": self.label_list[index],
-            "r_t_list": r_t_list,
-            "r_i_list": r_i_list,
+            "r_t_list": load_rows("text", text_ids),
+            "r_i_list": load_rows("image", image_ids),
             "missing_mask": self.missing_mask_list[index],
-            "r_l_list": r_l_list[:k]
+            "r_l_list": r_l_list
         }
+        if self.qanc:
+            sample.update(image_neighbor_mask=image_mask, text_neighbor_mask=text_mask)
         if self.clean_targets:
             # 仅训练缺失行读取本样本的干净特征，与检索到的邻居特征分开。
             sample["clean_modality"] = missing
@@ -78,19 +107,16 @@ class RetrievalDataset(torch.utils.data.Dataset):
             else:
                 sample["clean_target"] = None
         if self.cross_role:
-            ids = image_ids[:k]
+            ids = image_ids
             sample["neighbor_texts"] = [self.bank_text[i] for i in ids]
             if missing is None:
                 # 完整样本的标签取自 i2i；额外取同一 ID 的文本，不改变 SAIM 的 t2t 输入。
-                sample["paired_text"] = np.stack([np.load(f"{self.bank}/text/{i}.npy")
-                                                  for i in ids])
+                sample["paired_text"] = np.stack(load_rows("text", ids))
                 if self.dual_labels:
-                    tids = text_ids[:k]
-                    sample["t2t_labels"] = self.t2t_r_l_list_list[index][:k]
+                    tids = text_ids
+                    sample["t2t_labels"] = text_labels
                     sample["t2t_texts"] = [self.bank_text[i] for i in tids]
-                    sample["t2t_image_mean"] = np.stack([
-                        np.load(f"{self.bank}/image/{i}.npy").mean(0, dtype=np.float32)
-                        for i in tids])
+                    sample["t2t_image_mean"] = np.stack(load_rows("image", tids, pooled=True))
         return sample
     def __len__(self):
         return len(self.text_list)
