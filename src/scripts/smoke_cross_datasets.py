@@ -47,10 +47,10 @@ def fixture(name):
         pd.DataFrame(dict(item_id=ids, missing_mask_7=states * len(splits))).to_pickle(dest / "missing_table.pkl")
 
 
-def check(name, mode, roles, collator, adaptive=False):
+def check(name, mode, roles, collator, adaptive=False, prompter_mode="saim", source="dual_fusion"):
     opts = dict(dataset_name=name, missing_type=mode, k=2, max_text_len=8, max_image_len=5,
-                cross_role=roles, cross_role_state_film=roles,
-                complete_label_source="dual_fusion" if roles else "i2i")
+                cross_role=roles, cross_role_state_film=roles, prompter_mode=prompter_mode,
+                complete_label_source=source if roles else "i2i")
     if adaptive:
         opts["adaptive_k"] = dict(enabled=True, min_k=1, relative_threshold=.85)
     cfg = ViltConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
@@ -63,7 +63,14 @@ def check(name, mode, roles, collator, adaptive=False):
             for ch in ("i2i", "t2t"):
                 ids, _, valid = ds._neighbors(0, ch)
                 assert ds.id_list[0] not in ids and valid == [True, False]
-        batch = collator([ds[i] for i in range(len(ds))])
+        rows = [ds[i] for i in range(len(ds))]
+        batch = collator(rows)
+        if prompter_mode == "rdcp":
+            ci = next(i for i, r in enumerate(rows) if "paired_text" in r)
+            expected = collator.tokenizer(rows[ci]["t2t_texts"], padding="max_length", truncation=True,
+                                          max_length=8, return_tensors="pt")["attention_mask"].bool()
+            assert torch.equal(batch["neighbor_text_mask"][ci], expected)
+            assert ("t2t_labels" in batch) == (source == "dual_fusion")
         batch["pixel_values"] = torch.nn.functional.interpolate(batch["pixel_values"], size=(16, 16))
         batch["pixel_mask"] = torch.ones(len(ds), 16, 16, dtype=torch.long)
         y = batch.pop("label")
@@ -84,12 +91,12 @@ def check(name, mode, roles, collator, adaptive=False):
                     ci = 0
                     for j, state in enumerate(batch["missing_mask"]):
                         labels = batch["r_l_list"][j][batch["image_neighbor_mask"][j]].tolist()
-                        if state == (2 if mode == "both" else 1):
+                        if source == "dual_fusion" and state == (2 if mode == "both" else 1):
                             labels += batch["t2t_labels"][ci][batch["text_neighbor_mask"][j]].tolist()
                             ci += 1
                         expected_mixed.append(any(label != labels[0] for label in labels))
                     assert out["cls_mixed_labels"].tolist() == expected_mixed
-                else:
+                elif "cls_mixed_labels" in out:
                     assert out["cls_mixed_labels"].shape == (3,) and out["cls_mixed_labels"].all()
                 for key, n in (("cls_effective_k", 3), ("rec_effective_k", 2)):
                     assert out[key].shape == (n,) and out[key].isfinite().all()
@@ -100,6 +107,10 @@ def check(name, mode, roles, collator, adaptive=False):
                 loss = compute_loss(y, name, **out)
                 assert loss.isfinite()
                 loss.backward()
+                if prompter_mode == "rdcp":
+                    grads = [p.grad for p in model.rdcp.parameters()]
+                    assert all(g is not None and g.isfinite().all() for g in grads)
+                    assert model.rdcp.modal_state_logits.grad.abs().sum() > 0 and model.rdcp.role_token_scale.grad.abs().sum() > 0
                 if roles:
                     grad = model.roles.state_film.grad
                     assert grad is not None and grad.isfinite().all()
@@ -132,7 +143,8 @@ def check(name, mode, roles, collator, adaptive=False):
                         torch.testing.assert_close(pred, after["missing_prediction"][key], atol=0, rtol=0)
                     if roles:
                         limit = im.sum(1).float()
-                        limit[complete] = .5 * (limit[complete] + tm[complete].sum(1))
+                        if source == "dual_fusion":
+                            limit[complete] = .5 * (limit[complete] + tm[complete].sum(1))
                         assert (out["cls_effective_k"] <= limit + 1e-5).all()
                     # 所有邻居均入选时，应退化为原固定 K 计算。
                     fixed = {k: v for k, v in batch.items() if k not in ("image_neighbor_mask", "text_neighbor_mask")}
@@ -153,7 +165,8 @@ def check(name, mode, roles, collator, adaptive=False):
                     torch.testing.assert_close(metric["f1_micro"], ref)
                 else:
                     torch.testing.assert_close(metric["accuracy"], (z.argmax(1) == y).float().mean())
-    print(f"PASS {name} {mode} cross_role={roles} adaptive={adaptive}", flush=True)
+    print(f"PASS {name} {mode} cross_role={roles} adaptive={adaptive} {prompter_mode} "
+          f"{opts['complete_label_source']}", flush=True)
 
 
 if __name__ == "__main__":
@@ -169,5 +182,8 @@ if __name__ == "__main__":
                     for roles in (False, True):
                         for adaptive in (False, True):
                             check(name, mode, roles, collator, adaptive)
+                            if roles:
+                                check(name, mode, roles, collator, adaptive, "rdcp")
+                                check(name, mode, roles, collator, adaptive, "rdcp", "i2i")
         finally:
             os.chdir(cwd)

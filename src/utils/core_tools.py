@@ -459,7 +459,7 @@ class Collator:
                 values = torch.from_numpy(np.stack([batch[i]["paired_text"] for i in complete]))
                 m = masks[complete].unsqueeze(-1)
                 supervision["paired_text_mean"] = (values * m).sum(2) / m.sum(2)
-                if "t2t_labels" in batch[complete[0]]:
+                if "t2t_texts" in batch[complete[0]]:
                     rows = [batch[i] for i in complete]
                     texts = [t for row in rows for t in row["t2t_texts"]]
                     tm = self.tokenizer(texts, padding="max_length", truncation=True,
@@ -467,8 +467,11 @@ class Collator:
                     tm = tm.reshape(len(rows), -1, self.max_text_len, 1)
                     supervision["t2t_text_mean"] = (r_t_list[complete] * tm).sum(2) / tm.sum(2).clamp_min(1)
                     supervision["t2t_image_mean"] = torch.from_numpy(np.stack([r["t2t_image_mean"] for r in rows]))
-                    supervision["t2t_labels"] = torch.as_tensor(
-                        np.asarray([r["t2t_labels"] for r in rows]), dtype=torch.long)
+                    # i2i 的配对文本已池化；完整行 r_t_list 的 token 实际来自 t2t。
+                    masks[complete] = tm.squeeze(-1).bool()
+                    if "t2t_labels" in rows[0]:
+                        supervision["t2t_labels"] = torch.as_tensor(
+                            np.asarray([r["t2t_labels"] for r in rows]), dtype=torch.long)
         if "clean_target" in batch[0]:
             # 文本与图像序列长度不同；各组内保留原 batch 顺序以对齐预测。
             for modality in ("text", "image"):
@@ -554,6 +557,20 @@ def print_init_msg(logger, cfg):
     if (cfg.data_para.get("adaptive_k") or {}).get("enabled"):
         logger.info(f"QANC: max_k={cfg.data_para.k}, {cfg.data_para.adaptive_k}")
     logger.info("Prompt Length: " + f"{cfg.model_para.prompt_len}")
+    logger.info("Prompter Mode: " + f"{cfg.model_para.get('prompter_mode', 'saim')}")
+    if cfg.model_para.get("prompter_mode", "saim") == "rdcp":
+        logger.info(
+            f"RDCP: hidden={cfg.model_para.get('rdcp_hidden', 128)}, "
+            f"dropout={cfg.model_para.get('rdcp_dropout', 0.5)}, "
+            f"label_film={cfg.model_para.get('rdcp_label_film', True)}, "
+            f"state_film={cfg.model_para.get('rdcp_state_film', True)}, "
+            f"diff_contrast={cfg.model_para.get('rdcp_diff_contrast', True)}, "
+            f"sem_mix={cfg.model_para.get('rdcp_sem_mix', 0.5)}, "
+            f"token_readout={cfg.model_para.get('rdcp_token_readout', 'clean_dual_mean')}, "
+            f"rdcp_lr_scale={cfg.optim_para.get('rdcp_lr_scale')}, "
+            f"rdcp_weight_decay={cfg.optim_para.get('rdcp_weight_decay')}, "
+            f"rdcp_adapter_only={cfg.optim_para.get('rdcp_adapter_only', False)}"
+        )
     if cfg.model_para.get("cross_role", False):
         logger.info(f"Cross-role FFN dropout: {cfg.model_para.get('cross_role_dropout', 0.0)}")
         logger.info(f"cross_role_attn_temp: {cfg.model_para.get('cross_role_attn_temp')}")
@@ -588,24 +605,49 @@ def make_saving_folder_and_logger(cfg):
     return father_folder_name, folder_name, logger
 
 def get_optim(max_steps, model, lr, weight_decay, warmup_rate=0.1, use_warmup=False,
-              roles_lr_scale=1.0, roles_weight_decay=None, **kwargs):
+              roles_lr_scale=1.0, roles_weight_decay=None,
+              rdcp_lr_scale=None, rdcp_weight_decay=None, rdcp_adapter_only=False, **kwargs):
     if not roles_lr_scale > 0:
         raise ValueError("roles_lr_scale must be positive.")
     if roles_weight_decay is not None and not roles_weight_decay >= 0:
         raise ValueError("roles_weight_decay must be nonnegative.")
+    if rdcp_lr_scale is not None and not rdcp_lr_scale > 0:
+        raise ValueError("rdcp_lr_scale must be positive.")
+    if rdcp_weight_decay is not None and not rdcp_weight_decay >= 0:
+        raise ValueError("rdcp_weight_decay must be nonnegative.")
+    split_roles = roles_lr_scale != 1.0 or roles_weight_decay is not None
+    split_rdcp = (rdcp_lr_scale is not None and rdcp_lr_scale != 1.0) or rdcp_weight_decay is not None
     params = model.parameters()
-    if roles_lr_scale != 1.0 or roles_weight_decay is not None:
-        base_params, role_params = [], []
+    if split_roles or split_rdcp:
+        base_params, role_params, rdcp_params = [], [], []
         for name, p in model.named_parameters():
-            if p.requires_grad:
-                (role_params if name.startswith("roles.") else base_params).append(p)
-        # baseline 无 roles 参数，保持原始单组参数顺序和优化器状态格式。
-        if role_params:
-            params = [
-                {"params": base_params},
-                {"params": role_params, "lr": lr * roles_lr_scale,
-                 "weight_decay": weight_decay if roles_weight_decay is None else roles_weight_decay},
-            ]
+            if not p.requires_grad:
+                continue
+            if split_roles and name.startswith("roles."):
+                role_params.append(p)
+            elif split_rdcp and name.startswith("rdcp.") and (
+                not rdcp_adapter_only or not any(
+                    name.startswith(f"rdcp.{k}.") for k in ("q_proj", "k_proj", "v_proj", "linear_out")
+                )
+            ):
+                rdcp_params.append(p)
+            else:
+                base_params.append(p)
+        # baseline 无 roles/rdcp 参数，保持原始单组参数顺序和优化器状态格式。
+        if role_params or rdcp_params:
+            params = [{"params": base_params}]
+            if role_params:
+                params.append({
+                    "params": role_params,
+                    "lr": lr * roles_lr_scale,
+                    "weight_decay": weight_decay if roles_weight_decay is None else roles_weight_decay,
+                })
+            if rdcp_params:
+                params.append({
+                    "params": rdcp_params,
+                    "lr": lr * (1.0 if rdcp_lr_scale is None else rdcp_lr_scale),
+                    "weight_decay": weight_decay if rdcp_weight_decay is None else rdcp_weight_decay,
+                })
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
     
     # Compute warmup steps only if warmup is enabled

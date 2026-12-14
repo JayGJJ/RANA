@@ -28,6 +28,7 @@ class RetrievalDataset(torch.utils.data.Dataset):
         self.k = k
         self.cross_role = kargs.get("cross_role", False)
         self.dual_labels = kargs.get("complete_label_source", "i2i") == "dual_fusion"
+        self.need_t2t_pairs = self.dual_labels or kargs.get("prompter_mode") == "rdcp"
         if self.cross_role:
             self.bank_text = {}
             for part in self.bank_splits:
@@ -110,11 +111,12 @@ class RetrievalDataset(torch.utils.data.Dataset):
             ids = image_ids
             sample["neighbor_texts"] = [self.bank_text[i] for i in ids]
             if missing is None:
-                # 完整样本的标签取自 i2i；额外取同一 ID 的文本，不改变 SAIM 的 t2t 输入。
+                # 两条检索通道各自按 ID 补齐配对特征，不按排名跨通道配对。
                 sample["paired_text"] = np.stack(load_rows("text", ids))
-                if self.dual_labels:
+                if self.need_t2t_pairs:
                     tids = text_ids
-                    sample["t2t_labels"] = text_labels
+                    if self.dual_labels:
+                        sample["t2t_labels"] = text_labels
                     sample["t2t_texts"] = [self.bank_text[i] for i in tids]
                     sample["t2t_image_mean"] = np.stack(load_rows("image", tids, pooled=True))
         return sample

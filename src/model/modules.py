@@ -96,13 +96,17 @@ class CMoEGenerator(nn.Module):
             ) for _ in range(self.num_expert)
         ])
 
-    def forward(self, rem_fea, ret_fea, return_effective_k=False, neighbor_mask=None, **kwargs):
+    def forward(self, rem_fea, ret_fea, return_effective_k=False, neighbor_mask=None,
+                return_weights=False, **kwargs):
         routing_score = self.router(rem_fea, ret_fea, neighbor_mask=neighbor_mask)
         expert_outs = []
         for k in range(self.num_expert):
             expert_outs.append(self.experts[k](ret_fea[:, k]))  # [B, S, hs]
         expert_outs = torch.stack(expert_outs, dim=1)  # [B, K, S, hs]
         gen_fea = torch.einsum('bksd,bk->bsd', expert_outs, routing_score)
+        if return_weights:
+            # 返回本次重建实际使用的路由权重，避免为提示分支重新计算。
+            return gen_fea, routing_score
         if return_effective_k:
             return gen_fea, effective_k(routing_score)
         return gen_fea
@@ -136,4 +140,131 @@ class SAIMPrompter(nn.Module):
         output = self.linear_out(output)
         output = neighbor_mean(output, kv_mask)
         return output
-    
+
+
+class RoleDifferentialSAIMPrompter(nn.Module):
+    """RDCP：跨模态邻居对齐 + 邻居标签条件化 + 双角色差异聚合 + 双流洁净观测角色引导读出。"""
+    def __init__(self, dim=768, hidden=128, dropout=0.5, label_film=True,
+                 state_film=True, diff_contrast=True, sem_mix=0.5,
+                 token_readout="clean_dual_mean", prompt_len=2):
+        super().__init__()
+        if token_readout not in ("none", "clean_dual_mean"):
+            raise ValueError("token_readout must be 'none' or 'clean_dual_mean'.")
+        self.dim = dim
+        self.sem_mix = float(sem_mix)
+        self.token_readout = token_readout
+        self.prompt_len = int(prompt_len)
+
+        # 与 SAIM 同构的跨模态 token 级对齐主干（保持全局学习率，不引入目标样本记忆捷径）
+        self.q_proj = nn.Linear(dim, dim)
+        self.k_proj = nn.Linear(dim, dim)
+        self.v_proj = nn.Linear(dim, dim)
+        self.linear_out = nn.Linear(dim, dim)
+        self.pooling = nn.AdaptiveAvgPool2d((2, dim))
+
+        # 零初始化轻量化角色适配器（通过 rdcp_adapter_only 分组施加低学习率与强权重衰减）
+        self.label_film = None
+        if label_film:
+            self.label_film = nn.Sequential(
+                nn.Linear(dim, hidden),
+                nn.LayerNorm(hidden),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden, 2 * dim),
+            )
+            nn.init.zeros_(self.label_film[-1].weight)
+            nn.init.zeros_(self.label_film[-1].bias)
+
+        self.diff_contrast = bool(diff_contrast)
+        self.role_refine = None
+        if diff_contrast:
+            self.role_refine = nn.Sequential(
+                nn.LayerNorm(2 * dim),
+                nn.Linear(2 * dim, hidden),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden, dim),
+            )
+            nn.init.zeros_(self.role_refine[-1].weight)
+            nn.init.zeros_(self.role_refine[-1].bias)
+
+        self.state_film = nn.Parameter(torch.zeros(3, 2 * dim)) if state_film else None
+
+        # 双流洁净观测角色引导读出：绕过面向 ITM 的 ViLT pooler，由角色提示聚合未受重建污染的 12 层上下文 token
+        self.role_token_scale = None
+        self.modal_state_logits = None
+        if self.token_readout == "clean_dual_mean":
+            self.role_token_scale = nn.Parameter(torch.zeros(2))
+            self.modal_state_logits = nn.Parameter(torch.zeros(3, 2))
+
+    @staticmethod
+    def _role_token_pool(tokens, role_q, scale, mask=None):
+        sim = (F.normalize(role_q, dim=-1).unsqueeze(1) * F.normalize(tokens, dim=-1)).sum(dim=-1)
+        logits = scale * sim
+        if mask is not None:
+            valid = mask.bool()
+            has_valid = valid.any(dim=-1, keepdim=True)
+            safe_valid = torch.where(has_valid, valid, torch.ones_like(valid))
+            logits = logits.masked_fill(~safe_valid, -1e4)
+        w = F.softmax(logits, dim=-1).to(tokens.dtype)
+        return torch.bmm(w.unsqueeze(1), tokens).squeeze(1)
+
+    def pool_modal_tokens(self, text_out, image_out, prompt_out, text_mask=None, image_mask=None, query_state=None):
+        if self.token_readout == "none":
+            return None
+        t_q = prompt_out[:, :self.prompt_len].mean(dim=1)
+        i_q = prompt_out[:, self.prompt_len:].mean(dim=1)
+        h_t = self._role_token_pool(text_out, t_q, self.role_token_scale[0], text_mask)
+        h_i = self._role_token_pool(image_out, i_q, self.role_token_scale[1], image_mask)
+        if query_state is None:
+            w = F.softmax(self.modal_state_logits.mean(dim=0, keepdim=True), dim=-1).expand(h_t.size(0), -1).to(h_t.dtype)
+        else:
+            w = F.softmax(self.modal_state_logits[query_state], dim=-1).to(h_t.dtype)
+        return w[:, 0:1] * h_t + w[:, 1:2] * h_i
+
+    def _per_neighbor_ctx(self, V, r_t, query_mask=None):
+        query = neighbor_mean(V, query_mask)
+        b, k, _, _ = r_t.shape
+        q = self.q_proj(query).unsqueeze(1).expand(b, k, -1, -1)
+        keys = self.k_proj(r_t)
+        vals = self.v_proj(r_t)
+        scores = torch.matmul(q, keys.transpose(-2, -1)) * (self.dim ** -0.5)
+        probs = F.softmax(scores, dim=-1)
+        out = torch.matmul(probs, vals)      # [B, K, S_q, D]
+        out = self.pooling(out)              # [B, K, 2, D]
+        return self.linear_out(out)          # [B, K, 2, D]
+
+    def _aggregate(self, ctx, sem_w, cls_w, kv_mask=None, label_emb=None, query_state=None):
+        if self.label_film is not None and label_emb is not None:
+            gamma, beta = self.label_film(label_emb.detach()).chunk(2, dim=-1)
+            ctx = ctx * (1 + gamma.unsqueeze(2)) + beta.unsqueeze(2)
+        if kv_mask is None:
+            k = ctx.size(1)
+            unif = sem_w.new_full((ctx.size(0), k), 1.0 / k)
+        else:
+            valid = kv_mask.to(sem_w.dtype)
+            unif = valid / valid.sum(1, keepdim=True).clamp_min(1)
+        w0 = self.sem_mix * sem_w.detach() + (1.0 - self.sem_mix) * unif
+        w1 = cls_w.detach()
+        slot0 = torch.einsum("bk,bkd->bd", w0, ctx[:, :, 0])
+        slot1 = torch.einsum("bk,bkd->bd", w1, ctx[:, :, 1])
+        roles = torch.stack((slot0, slot1), dim=1)  # [B, 2, D]
+        if self.role_refine is not None:
+            diff = roles - roles.flip(1)
+            roles = roles + self.role_refine(torch.cat((roles, diff), dim=-1))
+        if self.state_film is not None:
+            if query_state is None:
+                raise ValueError("RDCP state_film requires query_state.")
+            g, b_ = self.state_film[query_state].chunk(2, dim=-1)
+            roles = roles * (1 + g.unsqueeze(1)) + b_.unsqueeze(1)
+        return roles
+
+    def forward(self, r_i_list, r_t_list, semantic_weights, cls_weights,
+                image_mask=None, text_mask=None, label_i=None, label_t=None, query_state=None):
+        ctx_i = self._per_neighbor_ctx(r_t_list, r_i_list, text_mask)
+        ctx_t = self._per_neighbor_ctx(r_i_list, r_t_list, image_mask)
+        i_prompt = self._aggregate(ctx_i, semantic_weights[:, 0], cls_weights[:, 0],
+                                   image_mask, label_i, query_state)
+        t_prompt = self._aggregate(ctx_t, semantic_weights[:, 1], cls_weights[:, 1],
+                                   text_mask, label_t, query_state)
+        return i_prompt, t_prompt

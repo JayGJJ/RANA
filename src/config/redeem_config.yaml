@@ -7,6 +7,7 @@ model_para:
   vilt_weights: "src/model/vilt/weights/mlm"
   prompt_pos: 0
   prompt_len: 1
+  prompter_mode: saim  # rdcp 需要 cross_role=true 且 prompt_len=2
   dropout_rate: 0.2
 
 

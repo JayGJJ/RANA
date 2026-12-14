@@ -78,17 +78,134 @@ def check(mode, roles, device, collator):
         print(f"PASS {mode=} {roles=} {split=}", flush=True)
 
 
+def check_attention_mask():
+    cfg = ViltConfig(hidden_size=16, intermediate_size=32, num_attention_heads=2,
+                     num_hidden_layers=1, vocab_size=32, image_size=16, patch_size=8,
+                     position_embedding_type="none")
+    vilt = ViltModel(cfg).eval()
+    attention = vilt.encoder.layer[0].attention.attention
+    x = torch.randn(2, 4, 16, requires_grad=True)
+    mask = torch.tensor([[1, 1, 0, 0], [1, 0, 1, 1]])
+    output, probs = attention(x, mask, output_attentions=True)
+    # 旧版沿 Query 维广播，对同一行所有 Key 加相同偏置，softmax 结果不变。
+    ref, expected = attention(x, output_attentions=True)
+    torch.testing.assert_close(probs, expected)
+    torch.testing.assert_close(output, ref)
+    print("PASS ViLT: original 2D query-bias mask")
+
+
+def check_rdcp(build, args, extras, im, tm):
+    for invalid in (
+        dict(prompter_mode="other"),
+        dict(prompter_mode="rdcp", cross_role=False),
+        dict(prompter_mode="rdcp", prompt_len=1),
+        dict(prompter_mode="rdcp", rdcp_token_readout="invalid"),
+    ):
+        try:
+            build(**invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"Invalid RDCP configuration accepted: {invalid}")
+
+    opts = dict(complete_label_source="dual_fusion", cross_role_state_film=True, cross_role_attn_temp=1.)
+    saim = build(**opts).eval()
+    case = build(**opts, prompter_mode="rdcp", rdcp_hidden=8, rdcp_dropout=0.0,
+                 rdcp_label_film=True, rdcp_state_film=True, rdcp_diff_contrast=True,
+                 rdcp_sem_mix=0.5, rdcp_token_readout="clean_dual_mean").eval()
+    head = case.rdcp
+    assert saim.rdcp is None and case.prompter is None
+    assert all(not p.requires_grad for p in case.pooler.parameters())
+    # 比较两种提示器时，显式对齐非提示器参数。
+    diff = case.load_state_dict(saim.state_dict(), strict=False)
+    assert all(k.startswith("rdcp.") for k in diff.missing_keys)
+    assert all(k.startswith("prompter.") for k in diff.unexpected_keys)
+
+    # 独立校验权重梯度隔离、掩码屏蔽与双流洁净读出零初始化行为。
+    images = torch.randn(2, 3, 5, 16, requires_grad=True)
+    texts = torch.randn(2, 3, 4, 16, requires_grad=True)
+    im_mask = torch.tensor([[True, True, False], [True, True, True]])
+    tm_mask = torch.tensor([[True, True, False], [True, False, True]])
+    rec = torch.tensor([[.8, .2, 0.], [.2, .3, .5]], requires_grad=True)
+    cls = torch.tensor([[.1, .9, 0.], [.7, .2, .1]], requires_grad=True)
+    lab_i = torch.randn(2, 3, 16, requires_grad=True)
+    lab_t = torch.randn(2, 3, 16, requires_grad=True)
+    q_state = torch.tensor([0, 2], dtype=torch.long)
+    prompts = head(images, texts, rec[:, None].expand(-1, 2, -1), cls[:, None].expand(-1, 2, -1),
+                   image_mask=im_mask, text_mask=tm_mask, label_i=lab_i, label_t=lab_t, query_state=q_state)
+    # 零初始化 token_readout 应精确退化为 0.5*(masked_mean(text) + masked_mean(image))
+    t_out = torch.randn(2, 4, 16)
+    i_out = torch.randn(2, 5, 16)
+    t_m = torch.tensor([[True, True, False, False], [True, True, True, False]])
+    i_m = torch.ones(2, 5, dtype=torch.bool)
+    p_out = torch.cat((prompts[1], prompts[0]), dim=1)
+    pooled = head.pool_modal_tokens(t_out, i_out, p_out, text_mask=t_m, image_mask=i_m, query_state=q_state)
+    t_ref = (t_out * t_m.unsqueeze(-1)).sum(1) / t_m.sum(1, keepdim=True)
+    i_ref = i_out.mean(1)
+    torch.testing.assert_close(pooled, 0.5 * (t_ref + i_ref), atol=1e-6, rtol=1e-6)
+    (sum(p.square().mean() for p in prompts) + pooled.square().mean()).backward()
+    assert rec.grad is None and cls.grad is None and lab_i.grad is None and lab_t.grad is None
+    assert not images.grad[0, 2].count_nonzero()
+
+    # 真实混合 batch：验证单次路由/判别调用、完整行均匀语义权重、掩码不变性与参数拆组。
+    state = args["missing_mask"]
+    full = state == 2
+    batch = dict(args, **extras, image_neighbor_mask=im, text_neighbor_mask=tm)
+    batch["neighbor_text_mask"] = torch.ones_like(args["r_t_list"][..., 0], dtype=torch.bool)
+    batch["attention_mask"] = args["attention_mask"].clone()
+    batch["attention_mask"][:, -1] = 0
+    rec_calls, cls_calls, rdcp_calls = [], [], []
+    def record_weights(*a, **kw):
+        weights = original_weights(*a, **kw)
+        cls_calls.append(weights)
+        return weights
+
+    original_weights = case.roles.neighbor_weights
+    hooks = [gen.router.register_forward_hook(lambda _, x, y: rec_calls.append(y))
+             for gen in (case.generator_t, case.generator_i)]
+    hooks.append(head.register_forward_hook(lambda _, x, y: rdcp_calls.append((x, y))))
+    case.train()
+    with patch.object(case.roles, "neighbor_weights", side_effect=record_weights):
+        out = case(**batch, return_missing_prediction=True)
+    for hook in hooks:
+        hook.remove()
+    assert len(rec_calls) == len(cls_calls) == 2 and len(rdcp_calls) == 1
+    inputs, _ = rdcp_calls[0]
+    _, _, semantic, discriminative = inputs
+    for j, weights in enumerate(rec_calls):
+        for branch in (0, 1):
+            torch.testing.assert_close(semantic[state == j, branch], weights)
+    torch.testing.assert_close(discriminative[:, 0], cls_calls[0][:, 0])
+    torch.testing.assert_close(discriminative[~full, 1], cls_calls[0][~full, 0])
+    torch.testing.assert_close(discriminative[full, 1], cls_calls[1][:, 0])
+    for m, keep in enumerate((im, tm)):
+        torch.testing.assert_close(semantic[full, m], keep[full] / keep[full].sum(1, keepdim=True))
+    case.zero_grad()
+    out["output"].square().mean().backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in head.parameters())
+    assert head.role_token_scale.grad.abs().sum() > 0 and head.modal_state_logits.grad.abs().sum() > 0
+
+    opt_rdcp, _ = get_optim(10, case, 1e-3, 5e-5, roles_lr_scale=0.1, roles_weight_decay=0.05,
+                            rdcp_lr_scale=0.1, rdcp_weight_decay=0.05, rdcp_adapter_only=True)
+    assert len(opt_rdcp.param_groups) == 3 and opt_rdcp.param_groups[2]["lr"] == 1e-4
+    adapter_ids = {id(p) for p in opt_rdcp.param_groups[2]["params"]}
+    assert id(head.role_token_scale) in adapter_ids and id(head.modal_state_logits) in adapter_ids
+    assert id(head.q_proj.weight) not in adapter_ids
+    print("PASS RDCP: role-differential SAIM prompter, clean dual-stream readout, frozen pooler, gradient isolation & adapter grouping")
+
+
 def check_offline():
+    check_attention_mask()
     # 小型 ViLT 走实际 REDEEM 前向，无需下载权重；邻居标签刻意混合，避免梯度天然为零。
     def build(**overrides):
         torch.manual_seed(2026)
         cfg = ViltConfig(hidden_size=16, intermediate_size=32, num_attention_heads=2,
                          num_hidden_layers=1, vocab_size=32, image_size=16, patch_size=8,
                          position_embedding_type="none")  # 仓库绝对位置插值只支持 768 维
-        kwargs = dict(cross_role=True, missing_type="both", cross_role_dropout=0.2)
+        kwargs = dict(cross_role=True, missing_type="both", cross_role_dropout=0.2, prompt_len=2)
         kwargs.update(overrides)
         return redeem(ViltModel(cfg), "hatememes", 4, 5, device="cpu", prompt_pos=0,
-                      prompt_len=2, dropout_rate=0.2, k=3, hs=16, **kwargs)
+                      dropout_rate=0.2, k=3, hs=16, **kwargs)
 
     default = build()
     def opt(model, **overrides):
@@ -182,6 +299,19 @@ def check_offline():
         hook.remove()
     print("PASS both: reconstruction groups, forward/backward, effective K")
 
+    # 旧版直接向原始掩码前拼接提示位，不把重建槽有效位写回 ViLT。
+    padded = dict(args, attention_mask=args["attention_mask"].clone())
+    padded["attention_mask"][:, -1] = 0
+    for case in (baseline, model):
+        attention = case.encoder_layer[0].attention.attention
+        with torch.no_grad(), patch.object(attention, "forward", wraps=attention.forward) as call:
+            case.eval()(**padded)
+        seen = call.call_args.args[1]
+        expected = torch.ones((n, 1 + 2 * case.prompt_len + 4 + 5), dtype=torch.bool)
+        expected[:, 1 + 2 * case.prompt_len + 3] = False
+        assert torch.equal(seen, expected)
+    print("PASS baseline/RDNW: original embedding mask with prompt prefix")
+
     # 两路标签故意相反，若误用了 i2i 标签或串行排名对齐，均值断言会失败。
     dual = build(complete_label_source="dual_fusion").eval()
     torch.nn.init.zeros_(dual.roles.label_q.weight)
@@ -260,6 +390,7 @@ def check_offline():
         assert grad is not None and grad.isfinite().all()
         assert grad.abs().sum(1).nonzero().flatten().tolist() == [0, 1, 2]
     print("PASS post-fuse FiLM: initial identity and state gradients for i2i/dual_fusion")
+    check_rdcp(build, args, extras, im, tm)
 
 
 if __name__ == "__main__":

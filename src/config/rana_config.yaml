@@ -7,6 +7,16 @@ model_para:
   vilt_weights: "dandelin/vilt-b32-mlm"
   prompt_pos: 0
   prompt_len: 2
+  # RDCP (Role-Differential Context Prompter + Clean Dual-Stream Token Readout)
+  # 设为 saim 可回退到原始 SAIM 提示器作对照实验；rdcp 要求 cross_role=true 且 prompt_len=2
+  prompter_mode: rdcp
+  rdcp_hidden: 128                      # 零初始化轻量角色适配器瓶颈维度
+  rdcp_dropout: 0.5                     # RDCP 角色适配器 dropout
+  rdcp_label_film: true                 # 用邻居类别原型 FiLM 调制逐邻居上下文
+  rdcp_state_film: true                 # 按缺失状态对双角色上下文做零初始化 FiLM 调制
+  rdcp_diff_contrast: true              # 显式输入 [角色, 角色差异] 建模语义/判别角色差分
+  rdcp_sem_mix: 0.5                     # 语义角色槽中重建权重与等权均值的混合比例
+  rdcp_token_readout: clean_dual_mean   # clean_dual_mean（双流洁净观测角色引导读出并冻结 pooler）或 none
   dropout_rate: 0.2
   # RANA / Cross-Role Evidence parameters (verified optimal unified config)
   cross_role: true
@@ -25,11 +35,12 @@ data_para:
   k: 9                      # QANA 推荐候选上限（固定 K 小邻域对照可用 k=5 且关闭 adaptive_k）
   # QANA / QANC 最优参数说明（开启后 k 为上限，各检索通道按自身相似度独立裁剪离群尾部）：
   # 1) HateMemes（当前默认，含反义混淆样本，需较高 min_k 防止 Top-1 混淆放大）：
-  #    - 推荐最优（K=9, both 5-seed 0.6914±0.0043）：enabled=true, min_k=7, relative_threshold=0.80, similarity_threshold=null
+  #    - 推荐最优（K=9 + RDCP v8a: both 5-seed 0.7067±0.0097, image 0.6939, text 0.7155）：
+  #      enabled=true, min_k=7, relative_threshold=0.80, similarity_threshold=null
   #    - 绝对阈值备选（免疫 top1=1.0 混淆膨胀）：enabled=true, min_k=5, relative_threshold=null, similarity_threshold=0.65
-  #    - 单模态缺失（image/text）或小 K（k=5）对照：建议设 enabled=false 使用固定 K
   # 2) MMIMDb（常规单调衰减语义检索，轻度尾部裁剪最优）：
-  #    - 推荐最优（K=9, both 3-seed 0.5996±0.0039, 三模式均分 0.5986）：enabled=true, min_k=3, relative_threshold=0.88, similarity_threshold=null
+  #    - 推荐最优（K=9 + RDCP v8a: both F1_micro 0.6098 / F1_sample 0.6085, image 0.6104, text 0.6193）：
+  #      enabled=true, min_k=3, relative_threshold=0.88, similarity_threshold=null
   #    - 注意：使用较小 k（如 k=5）时需同步满足 min_k <= k 或设 enabled=false
   adaptive_k:
     enabled: true
@@ -44,6 +55,9 @@ optim_para:
   weight_decay: 0.00005
   roles_lr_scale: 0.1                   # roles.* 独立学习率缩放（1.0 沿用全局 lr）
   roles_weight_decay: 0.05              # roles.* 独立权重衰减（null 沿用全局 weight_decay）
+  rdcp_lr_scale: 0.1                    # rdcp 角色适配器独立学习率缩放（null 沿用全局 lr）
+  rdcp_weight_decay: 0.05               # rdcp 角色适配器独立权重衰减（null 沿用全局 weight_decay）
+  rdcp_adapter_only: true               # true 时仅对 rdcp 轻量适配器参数拆组，保留 q/k/v/linear_out 全局 lr
   use_warmup: True
   warmup_rate: 0.1
 
