@@ -2,7 +2,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from .modules import (CMoEGenerator, SAIMPrompter, RoleDifferentialSAIMPrompter,
-                      CrossRoleEvidence, effective_k, token_mean, neighbor_mean)
+                      CrossRoleEvidence, effective_k, token_mean)
 from .vilt import ViltModel
 
 
@@ -122,36 +122,19 @@ class redeem(torch.nn.Module):
         else:
             self.rdcp = None
 
-    def _saim_prompts(self, images, texts, image_mask, text_mask):
-        return (self.prompter(texts, images, text_mask, image_mask),
-                self.prompter(images, texts, image_mask, text_mask))
-
-    @staticmethod
-    def _semantic_weights(rec_weights, complete_idx, neighbor_mask):
-        # 完整行仅在提示分支使用等权语义上下文，不改变生成器或重建有效 K。
-        if not complete_idx.numel():
-            return rec_weights
-        if neighbor_mask is None:
-            k = rec_weights.size(1)
-            uniform = rec_weights.new_full((complete_idx.numel(), k), 1. / k)
-        else:
-            valid = neighbor_mask[complete_idx].to(rec_weights.dtype)
-            uniform = valid / valid.sum(1, keepdim=True).clamp_min(1)
-        return rec_weights.index_copy(0, complete_idx, uniform)
-
     def _neighbor_labels(self, labels):
         if self.dataset_name == "mmimdb":
             # 多标签邻居使用类别嵌入之和，不按正标签数归一化。
             return labels.to(self.label_enhanced.dtype) @ self.label_enhanced
         return self.label_enhanced[labels]
 
-    def _label_weights(self, features, text_missing, image_missing, neighbor_mask=None):
+    def _label_weights(self, features, text_missing, image_missing):
         state = None
         if self.use_state_film:
             # 使用已解码的掩码，而非原始 missing_mask，统一单缺失与 both 的编码。
             state = torch.full_like(text_missing, 2, dtype=torch.long)
             state.masked_fill_(text_missing, 0).masked_fill_(image_missing, 1)
-        return self.roles.neighbor_weights(*features, query_state=state, neighbor_mask=neighbor_mask)
+        return self.roles.neighbor_weights(*features, query_state=state)
 
     def freeze(self):
         for param in self.embedding_layer.parameters():
@@ -173,7 +156,7 @@ class redeem(torch.nn.Module):
                 missing_mask: torch.Tensor,
                 image_token_type_idx=1, return_missing_prediction=False,
                 neighbor_text_mask=None, paired_text_mean=None, t2t_text_mean=None,
-                t2t_image_mean=None, t2t_labels=None, image_neighbor_mask=None, text_neighbor_mask=None):
+                t2t_image_mean=None, t2t_labels=None):
         embedding, attention_mask = self.embedding_layer(input_ids=input_ids,
                                                          attention_mask=attention_mask,
                                                          token_type_ids=token_type_ids,
@@ -201,8 +184,7 @@ class redeem(torch.nn.Module):
             self.missing_type in ("image", "both"))
         if self.missing_type in ("text", "image"):
             source, neighbors = (image_emb, r_t_list) if self.missing_type == "text" else (text_emb, r_i_list)
-            mask = text_neighbor_mask if self.missing_type == "text" else image_neighbor_mask
-            padding = self.generator(source, neighbors, return_weights=self.cross_role, neighbor_mask=mask)
+            padding = self.generator(source, neighbors, return_weights=self.cross_role)
             if self.roles is not None:
                 padding, rec_weights = padding
         if self.missing_type == "text":
@@ -230,11 +212,9 @@ class redeem(torch.nn.Module):
             ii = image_missing.nonzero(as_tuple=True)[0]
             # 空组仍传零行张量，保留 AdamW 所需的零梯度，而不计算无关样本。
             padding_t = self.generator_t(image_emb.index_select(0, ti), r_t_list.index_select(0, ti),
-                                         return_weights=self.cross_role,
-                                         neighbor_mask=None if text_neighbor_mask is None else text_neighbor_mask[ti])
+                                         return_weights=self.cross_role)
             padding_i = self.generator_i(text_emb.index_select(0, ii), r_i_list.index_select(0, ii),
-                                         return_weights=self.cross_role,
-                                         neighbor_mask=None if image_neighbor_mask is None else image_neighbor_mask[ii])
+                                         return_weights=self.cross_role)
             if self.cross_role:
                 padding_t, weights_t = padding_t
                 padding_i, weights_i = padding_i
@@ -250,7 +230,8 @@ class redeem(torch.nn.Module):
                 recon_loss = recon_loss_t + recon_loss_i
 
         if self.prompter is not None:
-            i_prompt, t_prompt = self._saim_prompts(r_i_list, r_t_list, image_neighbor_mask, text_neighbor_mask)
+            i_prompt = self.prompter(r_t_list, r_i_list)
+            t_prompt = self.prompter(r_i_list, r_t_list)
 
         label_cls = self.label_enhanced
         neighbor_label_i = self._neighbor_labels(r_l_list)
@@ -268,7 +249,7 @@ class redeem(torch.nn.Module):
             if paired_text_mean is not None:
                 nt = nt.index_copy(0, idx, paired_text_mean)
             features = (token_mean(image_emb, im), token_mean(text_emb, tm), token_mean(r_i_list), nt)
-            w = self._label_weights(features, text_missing, image_missing, image_neighbor_mask)
+            w = self._label_weights(features, text_missing, image_missing)
             label_emb = w @ label_emb
             cls_effective_k = effective_k(w.squeeze(1))
             if need_t2t and idx.numel():
@@ -276,8 +257,7 @@ class redeem(torch.nn.Module):
                     raise ValueError("RDCP and dual_fusion need paired i2i and t2t features for complete rows.")
                 # 复用同一判别头策略，但各路在自己的 K 个邻居上独立归一化。
                 second = (features[0][idx], features[1][idx], t2t_image_mean, t2t_text_mean)
-                wt = self._label_weights(second, text_missing[idx], image_missing[idx],
-                                         None if text_neighbor_mask is None else text_neighbor_mask[idx])
+                wt = self._label_weights(second, text_missing[idx], image_missing[idx])
             if self.complete_label_source == "dual_fusion" and idx.numel():
                 if t2t_labels is None:
                     raise ValueError("dual_fusion needs t2t labels for complete rows.")
@@ -290,8 +270,9 @@ class redeem(torch.nn.Module):
                 text_cls = w.squeeze(1)
                 if idx.numel():
                     text_cls = text_cls.index_copy(0, idx, wt.squeeze(1))
-                semantic = torch.stack((self._semantic_weights(rec_weights, idx, image_neighbor_mask),
-                                        self._semantic_weights(rec_weights, idx, text_neighbor_mask)), dim=1)
+                # 完整行每路均有 K 个邻居，提示分支使用等权；缺失行复用实际路由权重。
+                semantic = rec_weights.index_fill(0, idx, 1.0 / rec_weights.size(1))
+                semantic = semantic[:, None].expand(-1, 2, -1)
                 cls = torch.stack((w.squeeze(1), text_cls), dim=1)
                 rdcp_state = torch.full_like(text_missing, 2, dtype=torch.long)
                 rdcp_state.masked_fill_(text_missing, 0).masked_fill_(image_missing, 1)
@@ -304,11 +285,10 @@ class redeem(torch.nn.Module):
                         neighbor_label_t[idx] = 0
                 i_prompt, t_prompt = self.rdcp(
                     r_i_list, r_t_list, semantic, cls,
-                    image_mask=image_neighbor_mask, text_mask=text_neighbor_mask,
                     label_i=neighbor_label_i, label_t=neighbor_label_t, query_state=rdcp_state,
                 )
         else:
-            label_emb = neighbor_mean(label_emb, image_neighbor_mask)
+            label_emb = label_emb.mean(dim=1)
         label_emb = label_emb.view(-1, 1, self.hs)
 
         output = torch.cat([text_emb, image_emb], dim=1)
@@ -352,19 +332,12 @@ class redeem(torch.nn.Module):
                 result["missing_prediction"]["text"] = padding_t if self.missing_type == "both" else padding[text_missing]
             if self.missing_type in ("both", "image"):
                 result["missing_prediction"]["image"] = padding_i if self.missing_type == "both" else padding[image_missing]
-        if self.cross_role or image_neighbor_mask is not None:
-            result["evidence_missing_mask"] = text_missing | image_missing
         if self.cross_role:
+            result["evidence_missing_mask"] = text_missing | image_missing
             result["cls_effective_k"] = cls_effective_k
-            dual = self.complete_label_source == "dual_fusion" and idx.numel()
-            if dual or image_neighbor_mask is not None:
-                def differs(labels, ref, mask):
-                    different = (labels != ref).reshape(*labels.shape[:2], -1).any(-1)
-                    return (different if mask is None else different & mask).any(1)
-                mixed = differs(r_l_list, r_l_list[:, :1], image_neighbor_mask)
-                if dual:
-                    mixed[idx] |= differs(t2t_labels, r_l_list[idx, :1],
-                                          None if text_neighbor_mask is None else text_neighbor_mask[idx])
+            if self.complete_label_source == "dual_fusion" and idx.numel():
+                mixed = (r_l_list != r_l_list[:, :1]).flatten(1).any(1)
+                mixed[idx] |= (t2t_labels != r_l_list[idx, :1]).flatten(1).any(1)
                 result["cls_mixed_labels"] = mixed
             result["rec_effective_k"] = effective_k(rec_weights[result["evidence_missing_mask"]])
         return result

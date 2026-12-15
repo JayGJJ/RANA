@@ -32,21 +32,8 @@ data_para:
   missing_rate: 0.7
   max_text_len: 128
   max_image_len: 145
-  k: 9                      # QANA 推荐候选上限（固定 K 小邻域对照可用 k=5 且关闭 adaptive_k）
-  # QANA / QANC 最优参数说明（开启后 k 为上限，各检索通道按自身相似度独立裁剪离群尾部）：
-  # 1) HateMemes（当前默认，含反义混淆样本，需较高 min_k 防止 Top-1 混淆放大）：
-  #    - 推荐最优（K=9 + RDCP v8a: both 5-seed 0.7067±0.0097, image 0.6939, text 0.7155）：
-  #      enabled=true, min_k=7, relative_threshold=0.80, similarity_threshold=null
-  #    - 绝对阈值备选（免疫 top1=1.0 混淆膨胀）：enabled=true, min_k=5, relative_threshold=null, similarity_threshold=0.65
-  # 2) MMIMDb（常规单调衰减语义检索，轻度尾部裁剪最优）：
-  #    - 推荐最优（K=9 + RDCP v8a: both F1_micro 0.6098 / F1_sample 0.6085, image 0.6104, text 0.6193）：
-  #      enabled=true, min_k=3, relative_threshold=0.88, similarity_threshold=null
-  #    - 注意：使用较小 k（如 k=5）时需同步满足 min_k <= k 或设 enabled=false
-  adaptive_k:
-    enabled: true
-    min_k: 7
-    similarity_threshold: null
-    relative_threshold: 0.80
+  k: 9                      # 每路最终邻居数
+  canc: true                # 同模态 Top-19 内等权融合两种相似度排名；false 直接用同模态 Top-K
 
 
 optim_para:

@@ -19,6 +19,7 @@ from transformers import BertTokenizer
 import json
 from tqdm import tqdm
 from transformers import AutoModel,AutoProcessor
+from canc import CANC
 # abbreviation: MCR: Multi-Channel Retriever
 
 def init_data_hatememes():
@@ -445,9 +446,6 @@ class Collator:
         r_t_list = torch.from_numpy(np.asarray(r_t_list, dtype=np.float32))
         r_i_list = torch.from_numpy(np.asarray(r_i_list, dtype=np.float32))
         supervision = {}
-        if "image_neighbor_mask" in batch[0]:
-            for key in ("image_neighbor_mask", "text_neighbor_mask"):
-                supervision[key] = torch.tensor([item[key] for item in batch], dtype=torch.bool)
         if "neighbor_texts" in batch[0]:
             texts = [text for item in batch for text in item["neighbor_texts"]]
             masks = self.tokenizer(texts, padding="max_length", truncation=True,
@@ -554,8 +552,11 @@ def print_init_msg(logger, cfg):
     logger.info("Number of Workers: " + f"{cfg.num_workers}")
     logger.info("Missing Rate: " + f"{cfg.data_para.missing_rate}")
     logger.info("Missing Type: " + f"{cfg.data_para.missing_type}")
-    if (cfg.data_para.get("adaptive_k") or {}).get("enabled"):
-        logger.info(f"QANC: max_k={cfg.data_para.k}, {cfg.data_para.adaptive_k}")
+    if cfg.data_para.get("canc", False):
+        logger.info(f"CANC: within-modal Top-{CANC.coarse_k} -> equal rank sum (i2i+i2t / t2t+t2i) "
+                    f"-> Top-{cfg.data_para.k}")
+    else:
+        logger.info(f"Baseline retrieval: within-modal Top-{cfg.data_para.k}")
     logger.info("Prompt Length: " + f"{cfg.model_para.prompt_len}")
     logger.info("Prompter Mode: " + f"{cfg.model_para.get('prompter_mode', 'saim')}")
     if cfg.model_para.get("prompter_mode", "saim") == "rdcp":

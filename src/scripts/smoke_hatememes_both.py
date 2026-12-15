@@ -2,8 +2,10 @@
 import argparse
 from unittest.mock import Mock, patch
 import numpy as np
+import pandas as pd
 import torch
 
+from canc import CANC
 from model.redeem import redeem
 from model.vilt import ViltConfig, ViltModel
 from utils.core_tools import Collator, compute_loss, get_dataset, get_optim, load_model
@@ -94,7 +96,33 @@ def check_attention_mask():
     print("PASS ViLT: original 2D query-bias mask")
 
 
-def check_rdcp(build, args, extras, im, tm):
+def check_canc():
+    # 第 20 个候选即使跨模态最高也不能入选；同分保留粗排相对顺序。
+    ids = list(range(21))
+    labels = [[i, -i] for i in ids]
+    vectors = [[-1., 0.]] * len(ids)
+    vectors[0] = vectors[20] = [1., 0.]
+    vectors[1], vectors[2], vectors[3] = [0., 1.], [10., 10.], [1., 1.]
+    vectors[4], vectors[19] = [2., 1.], [3., 1.]
+    frame = pd.DataFrame(dict(item_id=ids, q_t=vectors, q_i=vectors[::-1]))
+    selector = CANC(3)
+    selector.add_bank(frame)
+    # q_t 跨模态前五为 [19, 4, 2, 3, 1]，候选 1~4 的名次和为 [6, 5, 7, 6]。
+    for key, expected in (("q_t", [2, 1, 4]), ("q_i", [1, 2, 3])):
+        selected, values = selector.select(0, [1., 0.], ids, labels, key)
+        assert selected == expected and values == [labels[i] for i in expected]
+    full = CANC(19)
+    full.add_bank(frame)
+    assert set(full.select(0, [1., 0.], ids, labels, "q_t")[0]) == set(range(1, 20))
+    for k in (0, 20, 2.5):
+        with np.testing.assert_raises(ValueError):
+            CANC(k)
+    with np.testing.assert_raises(ValueError):
+        selector.select(0, [1., 0.], ids[:3], labels[:3], "q_t")
+    print("PASS CANC: self exclusion, Top-19, equal rank sum, stable ties and paired labels")
+
+
+def check_rdcp(build, args, extras):
     for invalid in (
         dict(prompter_mode="other"),
         dict(prompter_mode="rdcp", cross_role=False),
@@ -121,18 +149,16 @@ def check_rdcp(build, args, extras, im, tm):
     assert all(k.startswith("rdcp.") for k in diff.missing_keys)
     assert all(k.startswith("prompter.") for k in diff.unexpected_keys)
 
-    # 独立校验权重梯度隔离、掩码屏蔽与双流洁净读出零初始化行为。
+    # 独立校验权重梯度隔离与双流洁净读出零初始化行为。
     images = torch.randn(2, 3, 5, 16, requires_grad=True)
     texts = torch.randn(2, 3, 4, 16, requires_grad=True)
-    im_mask = torch.tensor([[True, True, False], [True, True, True]])
-    tm_mask = torch.tensor([[True, True, False], [True, False, True]])
     rec = torch.tensor([[.8, .2, 0.], [.2, .3, .5]], requires_grad=True)
     cls = torch.tensor([[.1, .9, 0.], [.7, .2, .1]], requires_grad=True)
     lab_i = torch.randn(2, 3, 16, requires_grad=True)
     lab_t = torch.randn(2, 3, 16, requires_grad=True)
     q_state = torch.tensor([0, 2], dtype=torch.long)
     prompts = head(images, texts, rec[:, None].expand(-1, 2, -1), cls[:, None].expand(-1, 2, -1),
-                   image_mask=im_mask, text_mask=tm_mask, label_i=lab_i, label_t=lab_t, query_state=q_state)
+                   label_i=lab_i, label_t=lab_t, query_state=q_state)
     # 零初始化 token_readout 应精确退化为 0.5*(masked_mean(text) + masked_mean(image))
     t_out = torch.randn(2, 4, 16)
     i_out = torch.randn(2, 5, 16)
@@ -145,12 +171,12 @@ def check_rdcp(build, args, extras, im, tm):
     torch.testing.assert_close(pooled, 0.5 * (t_ref + i_ref), atol=1e-6, rtol=1e-6)
     (sum(p.square().mean() for p in prompts) + pooled.square().mean()).backward()
     assert rec.grad is None and cls.grad is None and lab_i.grad is None and lab_t.grad is None
-    assert not images.grad[0, 2].count_nonzero()
+    assert images.grad.isfinite().all() and texts.grad.isfinite().all()
 
-    # 真实混合 batch：验证单次路由/判别调用、完整行均匀语义权重、掩码不变性与参数拆组。
+    # 真实混合 batch：验证单次路由/判别调用、完整行均匀语义权重与参数拆组。
     state = args["missing_mask"]
     full = state == 2
-    batch = dict(args, **extras, image_neighbor_mask=im, text_neighbor_mask=tm)
+    batch = dict(args, **extras)
     batch["neighbor_text_mask"] = torch.ones_like(args["r_t_list"][..., 0], dtype=torch.bool)
     batch["attention_mask"] = args["attention_mask"].clone()
     batch["attention_mask"][:, -1] = 0
@@ -178,8 +204,7 @@ def check_rdcp(build, args, extras, im, tm):
     torch.testing.assert_close(discriminative[:, 0], cls_calls[0][:, 0])
     torch.testing.assert_close(discriminative[~full, 1], cls_calls[0][~full, 0])
     torch.testing.assert_close(discriminative[full, 1], cls_calls[1][:, 0])
-    for m, keep in enumerate((im, tm)):
-        torch.testing.assert_close(semantic[full, m], keep[full] / keep[full].sum(1, keepdim=True))
+    torch.testing.assert_close(semantic[full], torch.full_like(semantic[full], 1 / semantic.size(-1)))
     case.zero_grad()
     out["output"].square().mean().backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in head.parameters())
@@ -195,6 +220,7 @@ def check_rdcp(build, args, extras, im, tm):
 
 
 def check_offline():
+    check_canc()
     check_attention_mask()
     # 小型 ViLT 走实际 REDEEM 前向，无需下载权重；邻居标签刻意混合，避免梯度天然为零。
     def build(**overrides):
@@ -339,22 +365,6 @@ def check_offline():
     assert torch.equal(out["evidence_missing_mask"], ~full)
     print("PASS complete dual fusion: 50/50 prompts, missing rows, effective K")
 
-    # 两个完整行分别截短 i2i / t2t，缺失行只走自身可用的一路。
-    im = torch.tensor([[1, 0, 0], [1, 1, 0], [1, 0, 0], [1, 1, 1]], dtype=torch.bool)
-    tm = torch.tensor([[1, 1, 1], [1, 1, 0], [1, 0, 0], [1, 0, 0]], dtype=torch.bool)
-    data = dict(args, **extras, image_neighbor_mask=im, text_neighbor_mask=tm)
-    masks = {"r_i_list": im, "r_t_list": tm, "paired_text_mean": im[full],
-             "t2t_image_mean": tm[full], "t2t_text_mean": tm[full]}
-    for key in masks:
-        data[key] = data[key].detach().requires_grad_()
-    out = dual(**data)
-    torch.testing.assert_close(out["cls_effective_k"], torch.tensor([2., 2., 1., 2.]))
-    out["output"].sum().backward()
-    for key, valid in masks.items():
-        grad = data[key].grad
-        assert grad is not None and grad.isfinite().all() and not grad[~valid].count_nonzero()
-    print("PASS QANC: per-route effective K and zero padding gradients")
-
     # 不等大的 batch 和样本组：缺失组 (1+1+4)/3=2，完整组 9，总值 5.5。
     stats, logger = NeighborStats(), Mock()
     for mask_values, ks in (([True, True], [1., 1.]), ([False, True], [9., 4.])):
@@ -390,7 +400,7 @@ def check_offline():
         assert grad is not None and grad.isfinite().all()
         assert grad.abs().sum(1).nonzero().flatten().tolist() == [0, 1, 2]
     print("PASS post-fuse FiLM: initial identity and state gradients for i2i/dual_fusion")
-    check_rdcp(build, args, extras, im, tm)
+    check_rdcp(build, args, extras)
 
 
 if __name__ == "__main__":

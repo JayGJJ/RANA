@@ -44,16 +44,8 @@ def clean_reconstruction_loss(predictions, targets, text_mask):
 class NeighborStats:
     def __init__(self):
         self.totals = None
-        self.selected = None
 
     def update(self, preds, inputs):
-        if "image_neighbor_mask" in inputs:
-            # 记录实际入选数（不是 1/Σw²）；缺失行的两种输入共享可见模态的检索结果。
-            image, text = inputs["image_neighbor_mask"].sum(1), inputs["text_neighbor_mask"].sum(1)
-            missing = preds["evidence_missing_mask"]
-            counts = torch.stack(((image * missing).sum(), missing.sum(), (image * ~missing).sum(),
-                                  (text * ~missing).sum(), (~missing).sum()))
-            self.selected = counts if self.selected is None else self.selected + counts
         if "cls_effective_k" not in preds:
             return
         cls, rec = preds["cls_effective_k"], preds["rec_effective_k"]
@@ -73,12 +65,6 @@ class NeighborStats:
             self.totals += batch
 
     def log(self, logger, split):
-        if self.selected is not None:
-            missing, nm, image, text, nc = self.selected.tolist()
-            def mean(total, n):
-                return f"{total/n:.3f}" if n else "N/A"
-            logger.info(f"{split}: QANC selected_k_missing={mean(missing, nm)}, "
-                        f"selected_k_complete_i2i={mean(image, nc)}, selected_k_complete_t2t={mean(text, nc)}")
         if self.totals is None:
             return
         values = self.totals.tolist()
