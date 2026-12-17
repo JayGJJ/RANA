@@ -1,4 +1,6 @@
+import sys
 from omegaconf import DictConfig
+from utils.config_compat import canonical_args
 from utils import (
     seed_init, 
     generate_missing_table,
@@ -20,4 +22,5 @@ def main(cfg: DictConfig):
     trainer.run()
 
 if  __name__ == '__main__':
+    sys.argv[1:] = canonical_args(sys.argv[1:])
     main()

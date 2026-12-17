@@ -2,28 +2,21 @@
 # two modality missing: 0 text missing, 1 image missing, 2 not missing
 
 model_para:
-  model_name: "redeem"
+  model_name: "rana"
   backbone: "vilt"
   vilt_weights: "dandelin/vilt-b32-mlm"
   prompt_pos: 0
   prompt_len: 2
-  # RDCP (Role-Differential Context Prompter + Clean Dual-Stream Token Readout)
-  # 设为 saim 可回退到原始 SAIM 提示器作对照实验；rdcp 要求 cross_role=true 且 prompt_len=2
-  prompter_mode: rdcp
-  rdcp_hidden: 128                      # 零初始化轻量角色适配器瓶颈维度
-  rdcp_dropout: 0.5                     # RDCP 角色适配器 dropout
-  rdcp_label_film: true                 # 用邻居类别原型 FiLM 调制逐邻居上下文
-  rdcp_state_film: true                 # 按缺失状态对双角色上下文做零初始化 FiLM 调制
-  rdcp_diff_contrast: true              # 显式输入 [角色, 角色差异] 建模语义/判别角色差分
-  rdcp_sem_mix: 0.5                     # 语义角色槽中重建权重与等权均值的混合比例
-  rdcp_token_readout: clean_dual_mean   # clean_dual_mean（双流洁净观测角色引导读出并冻结 pooler）或 none
+  # RCCP: Role-Conditioned Context Prompting
+  prompter_mode: rccp                   # saim 为有效位置池化对照；rccp 需要 rdnw=true 且 prompt_len=2
+  rccp_query_weighting: role            # role 用 RDNW 权重构造 Query；uniform 使用等权邻居均值
   dropout_rate: 0.2
-  # RANA / Cross-Role Evidence parameters (verified optimal unified config)
-  cross_role: true
-  cross_role_attn_temp: 1.0             # 固定温度余弦注意力（null 保留缩放点积）
-  cross_role_state_film: true           # 在 fuse 后、残差 FFN 前按三种缺失状态做 FiLM 调制
+  # RDNW: Role-Decoupled Neighbor Weighting
+  rdnw: true
+  rdnw_attn_temp: 1.0                   # 固定温度余弦注意力（null 保留缩放点积）
+  rdnw_state_film: true                 # 在 fuse 后、残差 FFN 前按三种缺失状态做 FiLM 调制
   complete_label_source: "dual_fusion"  # "i2i" 或 "dual_fusion"（完整行等权融合 i2i 与 t2t 标签）
-  cross_role_dropout: 0.5               # 仅用于标签证据融合 FFN；设为 0 可关闭
+  rdnw_dropout: 0.5                     # 仅用于标签证据融合 FFN；设为 0 可关闭
 
 
 data_para:
@@ -40,11 +33,8 @@ optim_para:
   name: "AdamW"
   lr: 0.001
   weight_decay: 0.00005
-  roles_lr_scale: 0.1                   # roles.* 独立学习率缩放（1.0 沿用全局 lr）
-  roles_weight_decay: 0.05              # roles.* 独立权重衰减（null 沿用全局 weight_decay）
-  rdcp_lr_scale: 0.1                    # rdcp 角色适配器独立学习率缩放（null 沿用全局 lr）
-  rdcp_weight_decay: 0.05               # rdcp 角色适配器独立权重衰减（null 沿用全局 weight_decay）
-  rdcp_adapter_only: true               # true 时仅对 rdcp 轻量适配器参数拆组，保留 q/k/v/linear_out 全局 lr
+  rdnw_lr_scale: 0.1                    # rdnw.* 独立学习率缩放（1.0 沿用全局 lr）
+  rdnw_weight_decay: 0.05               # rdnw.* 独立权重衰减（null 沿用全局 weight_decay）
   use_warmup: True
   warmup_rate: 0.1
 

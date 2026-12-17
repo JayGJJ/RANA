@@ -10,7 +10,7 @@ import random
 from datetime import datetime
 import numpy as np
 import torch
-from model import redeem as Model
+from model import RANA
 from model import ViltModel, ViltImageProcessor
 import importlib
 from PIL import Image
@@ -20,7 +20,7 @@ import json
 from tqdm import tqdm
 from transformers import AutoModel,AutoProcessor
 from canc import CANC
-# abbreviation: MCR: Multi-Channel Retriever
+
 
 def init_data_hatememes():
     for split in tqdm(['train', 'dev', 'test_seen']):
@@ -157,7 +157,7 @@ class MemoryBankGenerator(torch.nn.Module):
                 end_idx = min(i + self.batch_size, len(self.df_valid))
                 self._process_batch(self.df_valid, start_idx, end_idx)
 
-class MCR():
+class CandidateRetriever:
     def __init__(self, cfg):
         self.dataset = cfg.data_para.dataset_name
         self.batch_size = cfg.batch_size
@@ -364,12 +364,12 @@ def resize_image(img, size=(384, 384)):
 
 def load_model(is_baseline=False, **kargs):
     if is_baseline:
-        pretrained_vlit = importlib.import_module(f"baselines.{kargs['model_name']}.vilt").ViltModel.from_pretrained('dandelin/vilt-b32-mlm')
+        pretrained_vilt = importlib.import_module(f"baselines.{kargs['model_name']}.vilt").ViltModel.from_pretrained('dandelin/vilt-b32-mlm')
         model = importlib.import_module(f"baselines.{kargs['model_name']}.model.{kargs['model_name']}")
         model = getattr(model, kargs['model_name'])
-        return model(vilt=pretrained_vlit, **kargs)
-    pretrained_vlit = ViltModel.from_pretrained('dandelin/vilt-b32-mlm')
-    model = Model(vilt=pretrained_vlit, **kargs)
+        return model(vilt=pretrained_vilt, **kargs)
+    pretrained_vilt = ViltModel.from_pretrained('dandelin/vilt-b32-mlm')
+    model = RANA(vilt=pretrained_vilt, **kargs)
     return model
 
 def get_dataset(dataset_name: str, model_name: str, **kargs):
@@ -456,7 +456,7 @@ class Collator:
             if complete:
                 values = torch.from_numpy(np.stack([batch[i]["paired_text"] for i in complete]))
                 m = masks[complete].unsqueeze(-1)
-                supervision["paired_text_mean"] = (values * m).sum(2) / m.sum(2)
+                supervision["paired_text_mean"] = (values * m).sum(2) / m.sum(2).clamp_min(1)
                 if "t2t_texts" in batch[complete[0]]:
                     rows = [batch[i] for i in complete]
                     texts = [t for row in rows for t in row["t2t_texts"]]
@@ -539,7 +539,7 @@ def seed_init(seed):
 def print_init_msg(logger, cfg):
     logger.info('Random Seed: ' + f"{cfg.seed} ")
     logger.info('Device: ' + f"{cfg.device} ")
-    logger.info('Model: ' + f"{cfg.model_para.model_name} ")
+    logger.info('Model: ' + f"{cfg.model_para.model_name.upper()} ")
     logger.info('Backbone: ' + f"{cfg.model_para.backbone}")
     logger.info("Dataset: " + f"{cfg.data_para.dataset_name}")
     logger.info("Optimizer: " + f"{cfg.optim_para.name}(lr = {cfg.optim_para.lr})")
@@ -558,26 +558,18 @@ def print_init_msg(logger, cfg):
     else:
         logger.info(f"Baseline retrieval: within-modal Top-{cfg.data_para.k}")
     logger.info("Prompt Length: " + f"{cfg.model_para.prompt_len}")
-    logger.info("Prompter Mode: " + f"{cfg.model_para.get('prompter_mode', 'saim')}")
-    if cfg.model_para.get("prompter_mode", "saim") == "rdcp":
-        logger.info(
-            f"RDCP: hidden={cfg.model_para.get('rdcp_hidden', 128)}, "
-            f"dropout={cfg.model_para.get('rdcp_dropout', 0.5)}, "
-            f"label_film={cfg.model_para.get('rdcp_label_film', True)}, "
-            f"state_film={cfg.model_para.get('rdcp_state_film', True)}, "
-            f"diff_contrast={cfg.model_para.get('rdcp_diff_contrast', True)}, "
-            f"sem_mix={cfg.model_para.get('rdcp_sem_mix', 0.5)}, "
-            f"token_readout={cfg.model_para.get('rdcp_token_readout', 'clean_dual_mean')}, "
-            f"rdcp_lr_scale={cfg.optim_para.get('rdcp_lr_scale')}, "
-            f"rdcp_weight_decay={cfg.optim_para.get('rdcp_weight_decay')}, "
-            f"rdcp_adapter_only={cfg.optim_para.get('rdcp_adapter_only', False)}"
-        )
-    if cfg.model_para.get("cross_role", False):
-        logger.info(f"Cross-role FFN dropout: {cfg.model_para.get('cross_role_dropout', 0.0)}")
-        logger.info(f"cross_role_attn_temp: {cfg.model_para.get('cross_role_attn_temp')}")
-        logger.info(f"roles_lr_scale: {cfg.optim_para.get('roles_lr_scale', 1.0)}, "
-                    f"roles_weight_decay: {cfg.optim_para.get('roles_weight_decay')}")
-        logger.info(f"Cross-role state FiLM: {cfg.model_para.get('cross_role_state_film', False)}")
+    logger.info("Prompter Mode: " + f"{cfg.model_para.get('prompter_mode', 'saim').upper()}")
+    if cfg.model_para.get("prompter_mode", "saim") == "rccp":
+        logger.info(f"RCCP: rccp_query_weighting={cfg.model_para.get('rccp_query_weighting', 'role')}, "
+                    "unmasked text keys, uniform output aggregation")
+    elif cfg.model_para.get("rdnw", False):
+        logger.info("SAIM: valid query pooling, masked text keys")
+    if cfg.model_para.get("rdnw", False):
+        logger.info(f"RDNW FFN dropout: {cfg.model_para.get('rdnw_dropout', 0.0)}")
+        logger.info(f"rdnw_attn_temp: {cfg.model_para.get('rdnw_attn_temp')}")
+        logger.info(f"rdnw_lr_scale: {cfg.optim_para.get('rdnw_lr_scale', 1.0)}, "
+                    f"rdnw_weight_decay: {cfg.optim_para.get('rdnw_weight_decay')}")
+        logger.info(f"RDNW state FiLM: {cfg.model_para.get('rdnw_state_film', False)}")
         logger.info(f"Complete label source: {cfg.model_para.get('complete_label_source', 'i2i')}")
     logger.info("Training Starts!")
 
@@ -606,49 +598,32 @@ def make_saving_folder_and_logger(cfg):
     return father_folder_name, folder_name, logger
 
 def get_optim(max_steps, model, lr, weight_decay, warmup_rate=0.1, use_warmup=False,
-              roles_lr_scale=1.0, roles_weight_decay=None,
-              rdcp_lr_scale=None, rdcp_weight_decay=None, rdcp_adapter_only=False, **kwargs):
-    if not roles_lr_scale > 0:
-        raise ValueError("roles_lr_scale must be positive.")
-    if roles_weight_decay is not None and not roles_weight_decay >= 0:
-        raise ValueError("roles_weight_decay must be nonnegative.")
-    if rdcp_lr_scale is not None and not rdcp_lr_scale > 0:
-        raise ValueError("rdcp_lr_scale must be positive.")
-    if rdcp_weight_decay is not None and not rdcp_weight_decay >= 0:
-        raise ValueError("rdcp_weight_decay must be nonnegative.")
-    split_roles = roles_lr_scale != 1.0 or roles_weight_decay is not None
-    split_rdcp = (rdcp_lr_scale is not None and rdcp_lr_scale != 1.0) or rdcp_weight_decay is not None
+              rdnw_lr_scale=1.0, rdnw_weight_decay=None, **kwargs):
+    if not rdnw_lr_scale > 0:
+        raise ValueError("rdnw_lr_scale must be positive.")
+    if rdnw_weight_decay is not None and not rdnw_weight_decay >= 0:
+        raise ValueError("rdnw_weight_decay must be nonnegative.")
+    split_rdnw = rdnw_lr_scale != 1.0 or rdnw_weight_decay is not None
     params = model.parameters()
-    if split_roles or split_rdcp:
-        base_params, role_params, rdcp_params = [], [], []
+    if split_rdnw:
+        base_params, rdnw_params = [], []
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            if split_roles and name.startswith("roles."):
-                role_params.append(p)
-            elif split_rdcp and name.startswith("rdcp.") and (
-                not rdcp_adapter_only or not any(
-                    name.startswith(f"rdcp.{k}.") for k in ("q_proj", "k_proj", "v_proj", "linear_out")
-                )
-            ):
-                rdcp_params.append(p)
+            if name.startswith("rdnw."):
+                rdnw_params.append(p)
             else:
                 base_params.append(p)
-        # baseline 无 roles/rdcp 参数，保持原始单组参数顺序和优化器状态格式。
-        if role_params or rdcp_params:
-            params = [{"params": base_params}]
-            if role_params:
-                params.append({
-                    "params": role_params,
-                    "lr": lr * roles_lr_scale,
-                    "weight_decay": weight_decay if roles_weight_decay is None else roles_weight_decay,
-                })
-            if rdcp_params:
-                params.append({
-                    "params": rdcp_params,
-                    "lr": lr * (1.0 if rdcp_lr_scale is None else rdcp_lr_scale),
-                    "weight_decay": weight_decay if rdcp_weight_decay is None else rdcp_weight_decay,
-                })
+        # baseline 无 RDNW 参数，保持原始单组参数顺序和优化器状态格式。
+        if rdnw_params:
+            params = [
+                {"params": base_params},
+                {
+                    "params": rdnw_params,
+                    "lr": lr * rdnw_lr_scale,
+                    "weight_decay": weight_decay if rdnw_weight_decay is None else rdnw_weight_decay,
+                },
+            ]
     optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
     
     # Compute warmup steps only if warmup is enabled

@@ -2,12 +2,12 @@
 # two modality missing: 0 text missing, 1 image missing, 2 not missing
 
 model_para:
-  model_name: "redeem"
+  model_name: "rana"
   backbone: "vilt"
   vilt_weights: "src/model/vilt/weights/mlm"
   prompt_pos: 0
   prompt_len: 1
-  prompter_mode: saim  # rdcp 需要 cross_role=true 且 prompt_len=2
+  prompter_mode: saim  # 原始基线，不启用 RDNW 和 RCCP
   dropout_rate: 0.2
 
 

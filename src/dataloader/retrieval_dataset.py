@@ -26,15 +26,14 @@ class RetrievalDataset(torch.utils.data.Dataset):
         elif missing_type == "both":
             missing_table = pd.read_pickle(f"dataset/missing_table/both/{self.dataset_name}/missing_table.pkl")
         self.k = k
-        self.cross_role = kargs.get("cross_role", False)
+        self.use_rdnw = kargs.get("rdnw", False)
         self.dual_labels = kargs.get("complete_label_source", "i2i") == "dual_fusion"
-        self.need_t2t_pairs = self.dual_labels or kargs.get("prompter_mode") == "rdcp"
-        if self.cross_role or canc:
+        if self.use_rdnw or canc:
             self.bank_text = {}
             bank_columns = ["item_id", "text"] + (["q_i", "q_t"] if canc else [])
             for part in self.bank_splits:
                 bank = dataframe if part == split else pd.read_pickle(os.path.join(root, f"{part}.pkl"))[bank_columns]
-                if self.cross_role:
+                if self.use_rdnw:
                     self.bank_text.update(zip(bank.item_id, bank.text))
                 if canc:
                     selector.add_bank(bank)
@@ -76,15 +75,20 @@ class RetrievalDataset(torch.utils.data.Dataset):
         return ids[index][:self.k], labels[index][:self.k]
 
     def __getitem__(self, index):
-        text = self.text_list[index]
-        image = Image.open(fr'dataset/{self.dataset_name}/image/{self.id_list[index]}.{self.image_extension}').convert("RGB")
-
         missing = self._missing(index)
+        text = self.text_list[index]
+        if self.use_rdnw and missing == "image":
+            # RDNW 各提示器统一使用占位图，原图仅作为训练时的 clean_target。
+            image = Image.new("RGB", (384, 384))
+        else:
+            image = Image.open(fr'dataset/{self.dataset_name}/image/{self.id_list[index]}.{self.image_extension}').convert("RGB")
         if missing == "text":
             text = "I love deep learning" * 1024
         primary = self._neighbors(index, "t2t" if missing == "image" else "i2i")
         image_ids, r_l_list = primary
-        text_ids, text_labels = self._neighbors(index, "t2t") if missing is None else primary
+        # i2i 单路对照中两种提示都使用图像邻域，不能把 i2i 标签配给 t2t 特征。
+        use_t2t = missing is None and (not self.use_rdnw or self.dual_labels)
+        text_ids, text_labels = self._neighbors(index, "t2t") if use_t2t else primary
 
         def load_rows(modality, ids, pooled=False):
             cache = {}
@@ -111,18 +115,16 @@ class RetrievalDataset(torch.utils.data.Dataset):
                     sample["clean_text"] = self.text_list[index]
             else:
                 sample["clean_target"] = None
-        if self.cross_role:
+        if self.use_rdnw:
             ids = image_ids
             sample["neighbor_texts"] = [self.bank_text[i] for i in ids]
             if missing is None:
                 # 两条检索通道各自按 ID 补齐配对特征，不按排名跨通道配对。
-                sample["paired_text"] = np.stack(load_rows("text", ids))
-                if self.need_t2t_pairs:
-                    tids = text_ids
-                    if self.dual_labels:
-                        sample["t2t_labels"] = text_labels
-                    sample["t2t_texts"] = [self.bank_text[i] for i in tids]
-                    sample["t2t_image_mean"] = np.stack(load_rows("image", tids, pooled=True))
+                sample["paired_text"] = np.stack(load_rows("text", ids) if self.dual_labels else sample["r_t_list"])
+                if self.dual_labels:
+                    sample["t2t_labels"] = text_labels
+                    sample["t2t_texts"] = [self.bank_text[i] for i in text_ids]
+                    sample["t2t_image_mean"] = np.stack(load_rows("image", text_ids, pooled=True))
         return sample
     def __len__(self):
         return len(self.text_list)

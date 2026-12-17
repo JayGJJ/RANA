@@ -1,4 +1,4 @@
-"""从 REDEEM 根目录运行：PYTHONPATH=src python src/scripts/smoke_hatememes_both.py"""
+"""从 RANA 根目录运行：PYTHONPATH=src python src/scripts/smoke_hatememes_both.py"""
 import argparse
 from unittest.mock import Mock, patch
 import numpy as np
@@ -6,17 +6,18 @@ import pandas as pd
 import torch
 
 from canc import CANC
-from model.redeem import redeem
+from model import RANA, RCCP, RDNW
 from model.vilt import ViltConfig, ViltModel
+from utils.config_compat import canonical_args
 from utils.core_tools import Collator, compute_loss, get_dataset, get_optim, load_model
 from utils.trainer import NeighborStats, clean_reconstruction_loss
 
 
-def check(mode, roles, device, collator):
-    config = dict(dataset_name="hatememes", model_name="redeem", missing_type=mode,
+def check(mode, rdnw, device, collator):
+    config = dict(dataset_name="hatememes", model_name="rana", missing_type=mode,
                   missing_rate=0.7, k=2, max_text_len=128, max_image_len=145,
                   prompt_pos=0, prompt_len=2, dropout_rate=0.2,
-                  cross_role=roles, cross_role_dropout=0.2, device=device)
+                  rdnw=rdnw, rdnw_dropout=0.2, device=device)
     model = load_model(**config).to(device)
     masks = (2, 1, 0, 0) if mode == "both" else (1, 0)
     for split in ("train", "valid", "test") if mode == "both" else ("train",):
@@ -31,7 +32,7 @@ def check(mode, roles, device, collator):
             if train and modality:
                 expected = np.load(f"dataset/memory_bank/hatememes/{modality}/{ds.id_list[i]}.npy")
                 np.testing.assert_array_equal(row["clean_target"], expected)
-            if roles:
+            if rdnw:
                 ids = (ds.t2t_list if modality == "image" else ds.i2i_list)[i][:ds.k]
                 assert row["neighbor_texts"] == [ds.bank_text[item] for item in ids]
                 assert ("paired_text" in row) == (modality is None)
@@ -48,7 +49,7 @@ def check(mode, roles, device, collator):
             with torch.set_grad_enabled(train):
                 out = model(**batch, return_missing_prediction=train)
                 assert out["output"].shape == (len(group), 2) and out["output"].isfinite().all()
-                if roles:
+                if rdnw:
                     stats = NeighborStats()
                     stats.update(out, batch)
                     n = sum(row["missing_mask"] != (2 if mode == "both" else 1) for row in group)
@@ -77,7 +78,7 @@ def check(mode, roles, device, collator):
                         if len(predictions[m]):
                             grad = next(gen.experts.parameters()).grad
                             assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
-        print(f"PASS {mode=} {roles=} {split=}", flush=True)
+        print(f"PASS {mode=} {rdnw=} {split=}", flush=True)
 
 
 def check_attention_mask():
@@ -122,82 +123,133 @@ def check_canc():
     print("PASS CANC: self exclusion, Top-19, equal rank sum, stable ties and paired labels")
 
 
-def check_rdcp(build, args, extras):
+@torch.no_grad()
+def check_prompt_masks(head):
+    # 文本有效长度为 3、1、0，后半段全是 padding。结果应等价于去除 padding 后再池化。
+    images = torch.randn(3, 2, 5, 16)
+    texts = torch.randn(3, 2, 8, 16)
+    mask = torch.arange(8) < torch.tensor([[3, 1], [1, 0], [0, 0]])[..., None]
+    i = head(texts, images, query_mask=mask)
+    t = head(images, texts, key_mask=mask)
+    for b, length in enumerate((3, 1)):
+        q = torch.stack([texts[b, mask[b, :, j], j].mean(0) for j in range(length)])
+        torch.testing.assert_close(i[b], head(q[None, None], images[b:b+1])[0])
+        ref = [head(images[b:b+1], x[m][None, None])[0] for x, m in zip(texts[b], mask[b]) if m.any()]
+        torch.testing.assert_close(t[b], torch.stack(ref).mean(0))
+    assert not i[2].count_nonzero() and not t[2].count_nonzero()
+    empty = head(torch.zeros_like(texts), images, query_mask=mask)
+    assert (i[:2] - empty[:2]).norm(dim=-1).min() > 0
+    print("PASS SAIM: compact valid queries, masked keys, short and empty texts")
+
+
+def check_role_queries(head, uniform):
+    images = torch.randn(2, 3, 5, 16)
+    texts = torch.randn(2, 3, 8, 16)
+    sources = torch.randn(2, 2, 3, 16, requires_grad=True)
+    alpha = torch.rand(2, 2, 3).softmax(-1).requires_grad_()
+    beta = torch.rand(2, 2, 3).softmax(-1).requires_grad_()
+    prompts = torch.stack(head(images, texts, sources, alpha, beta), dim=1)
+    with torch.no_grad():
+        # 验证角色权重只用于构造 Q，K/V 不加 key_mask，输出端只做等权平均。
+        for b in range(2):
+            for m, neighbors in enumerate((images[b], texts[b])):
+                weights = torch.stack((alpha[b, m], beta[b, m]))
+                query = head.role_queries[m] + weights @ sources[b, m]
+                ref = [head.linear_out(head._attend(query[None], x[None, None]))[0, 0] for x in neighbors]
+                torch.testing.assert_close(prompts[b, m], torch.stack(ref).mean(0))
+        for role, (a, c) in enumerate(((alpha.flip(2), beta), (alpha, beta.flip(2)))):
+            changed = torch.stack(head(images, texts, sources, a, c), dim=1)
+            torch.testing.assert_close(changed[:, :, 1-role], prompts[:, :, 1-role])
+            assert not torch.allclose(changed[:, :, role], prompts[:, :, role])
+        eq = torch.full_like(alpha, 1 / 3)
+        torch.testing.assert_close(uniform(images, texts, sources, alpha, beta),
+                                   head(images, texts, sources, eq, eq))
+        perm = [1, 2, 0]
+        permuted = head(images[:, perm], texts[:, perm], sources[:, :, perm],
+                        alpha[:, :, perm], beta[:, :, perm])
+        torch.testing.assert_close(torch.stack(permuted, dim=1), prompts)
+    prompts.square().mean().backward()
+    assert alpha.grad is None and beta.grad is None and sources.grad.norm() > 0
+    print("PASS RCCP: independent role queries, uniform control, unmasked keys, permutation and weight isolation")
+
+
+def check_rccp(build, args, extras):
     for invalid in (
         dict(prompter_mode="other"),
-        dict(prompter_mode="rdcp", cross_role=False),
-        dict(prompter_mode="rdcp", prompt_len=1),
-        dict(prompter_mode="rdcp", rdcp_token_readout="invalid"),
+        dict(prompter_mode="rccp", rdnw=False),
+        dict(prompter_mode="rccp", prompt_len=1),
+        dict(prompter_mode="rccp", rccp_query_weighting="invalid"),
     ):
         try:
             build(**invalid)
         except ValueError:
             pass
         else:
-            raise AssertionError(f"Invalid RDCP configuration accepted: {invalid}")
+            raise AssertionError(f"Invalid RCCP configuration accepted: {invalid}")
 
-    opts = dict(complete_label_source="dual_fusion", cross_role_state_film=True, cross_role_attn_temp=1.)
+    opts = dict(complete_label_source="dual_fusion", rdnw_state_film=True, rdnw_attn_temp=1.)
     saim = build(**opts).eval()
-    case = build(**opts, prompter_mode="rdcp", rdcp_hidden=8, rdcp_dropout=0.0,
-                 rdcp_label_film=True, rdcp_state_film=True, rdcp_diff_contrast=True,
-                 rdcp_sem_mix=0.5, rdcp_token_readout="clean_dual_mean").eval()
-    head = case.rdcp
-    assert saim.rdcp is None and case.prompter is None
-    assert all(not p.requires_grad for p in case.pooler.parameters())
-    # 比较两种提示器时，显式对齐非提示器参数。
-    diff = case.load_state_dict(saim.state_dict(), strict=False)
-    assert all(k.startswith("rdcp.") for k in diff.missing_keys)
-    assert all(k.startswith("prompter.") for k in diff.unexpected_keys)
-
-    # 独立校验权重梯度隔离与双流洁净读出零初始化行为。
-    images = torch.randn(2, 3, 5, 16, requires_grad=True)
-    texts = torch.randn(2, 3, 4, 16, requires_grad=True)
-    rec = torch.tensor([[.8, .2, 0.], [.2, .3, .5]], requires_grad=True)
-    cls = torch.tensor([[.1, .9, 0.], [.7, .2, .1]], requires_grad=True)
-    lab_i = torch.randn(2, 3, 16, requires_grad=True)
-    lab_t = torch.randn(2, 3, 16, requires_grad=True)
-    q_state = torch.tensor([0, 2], dtype=torch.long)
-    prompts = head(images, texts, rec[:, None].expand(-1, 2, -1), cls[:, None].expand(-1, 2, -1),
-                   label_i=lab_i, label_t=lab_t, query_state=q_state)
-    # 零初始化 token_readout 应精确退化为 0.5*(masked_mean(text) + masked_mean(image))
-    t_out = torch.randn(2, 4, 16)
-    i_out = torch.randn(2, 5, 16)
-    t_m = torch.tensor([[True, True, False, False], [True, True, True, False]])
-    i_m = torch.ones(2, 5, dtype=torch.bool)
-    p_out = torch.cat((prompts[1], prompts[0]), dim=1)
-    pooled = head.pool_modal_tokens(t_out, i_out, p_out, text_mask=t_m, image_mask=i_m, query_state=q_state)
-    t_ref = (t_out * t_m.unsqueeze(-1)).sum(1) / t_m.sum(1, keepdim=True)
-    i_ref = i_out.mean(1)
-    torch.testing.assert_close(pooled, 0.5 * (t_ref + i_ref), atol=1e-6, rtol=1e-6)
-    (sum(p.square().mean() for p in prompts) + pooled.square().mean()).backward()
-    assert rec.grad is None and cls.grad is None and lab_i.grad is None and lab_t.grad is None
-    assert images.grad.isfinite().all() and texts.grad.isfinite().all()
+    rng_after_init = torch.random.get_rng_state()
+    check_prompt_masks(saim.prompter)
+    uniform = build(**opts, prompter_mode="rccp", rccp_query_weighting="uniform").eval()
+    assert torch.equal(torch.random.get_rng_state(), rng_after_init)
+    case = build(**opts, prompter_mode="rccp").eval()
+    assert isinstance(case.rdnw, RDNW) and isinstance(case.prompter, RCCP)
+    assert torch.equal(torch.random.get_rng_state(), rng_after_init)
+    torch.testing.assert_close(case.state_dict(), uniform.state_dict(), rtol=0, atol=0)
+    # 模拟旧版权重，并确认严格加载确实覆盖了判别头参数。
+    legacy = {k.replace("rdnw.", "roles.", 1): v for k, v in uniform.state_dict().items()}
+    with torch.no_grad():
+        case.rdnw.label_q.weight.zero_()
+    case.load_state_dict(legacy, strict=True)
+    torch.testing.assert_close(case.state_dict(), uniform.state_dict(), rtol=0, atol=0)
+    print("PASS RANA: strict checkpoint migration")
+    shared = case.state_dict()
+    assert shared.pop("prompter.role_queries").shape == (2, 2, 16)
+    torch.testing.assert_close(shared, saim.state_dict(), rtol=0, atol=0)
+    head = case.prompter
+    check_role_queries(head, uniform.prompter)
 
     # 真实混合 batch：验证单次路由/判别调用、完整行均匀语义权重与参数拆组。
     state = args["missing_mask"]
     full = state == 2
     batch = dict(args, **extras)
     batch["neighbor_text_mask"] = torch.ones_like(args["r_t_list"][..., 0], dtype=torch.bool)
+    batch["neighbor_text_mask"][:, :, -1] = False
     batch["attention_mask"] = args["attention_mask"].clone()
     batch["attention_mask"][:, -1] = 0
-    rec_calls, cls_calls, rdcp_calls = [], [], []
+    # 三组只改变提示器，不改变重建、邻居权重或标签融合。
+    with torch.no_grad():
+        torch.manual_seed(7)
+        ref = saim(**batch, return_missing_prediction=True)
+        for model in (uniform, case):
+            torch.manual_seed(7)
+            actual = model(**batch, return_missing_prediction=True)
+            for key in ref.keys() - {"output"}:
+                torch.testing.assert_close(actual[key], ref[key], rtol=0, atol=0)
+
+    rec_calls, cls_calls, rccp_calls = [], [], []
     def record_weights(*a, **kw):
         weights = original_weights(*a, **kw)
         cls_calls.append(weights)
         return weights
 
-    original_weights = case.roles.neighbor_weights
+    original_weights = case.rdnw.neighbor_weights
     hooks = [gen.router.register_forward_hook(lambda _, x, y: rec_calls.append(y))
              for gen in (case.generator_t, case.generator_i)]
-    hooks.append(head.register_forward_hook(lambda _, x, y: rdcp_calls.append((x, y))))
+    hooks.append(head.register_forward_hook(lambda _, x, y: rccp_calls.append((x, y))))
     case.train()
-    with patch.object(case.roles, "neighbor_weights", side_effect=record_weights):
+    with patch.object(case.rdnw, "neighbor_weights", side_effect=record_weights):
         out = case(**batch, return_missing_prediction=True)
     for hook in hooks:
         hook.remove()
-    assert len(rec_calls) == len(cls_calls) == 2 and len(rdcp_calls) == 1
-    inputs, _ = rdcp_calls[0]
-    _, _, semantic, discriminative = inputs
+    assert len(rec_calls) == len(cls_calls) == 2 and len(rccp_calls) == 1
+    inputs, _ = rccp_calls[0]
+    images, texts, sources, semantic, discriminative = inputs
+    torch.testing.assert_close(sources[~full, 0], texts[~full, :, :-1].mean(2))
+    torch.testing.assert_close(sources[~full, 1], images[~full].mean(2))
+    torch.testing.assert_close(sources[full, 0], batch["paired_text_mean"])
+    torch.testing.assert_close(sources[full, 1], batch["t2t_image_mean"])
     for j, weights in enumerate(rec_calls):
         for branch in (0, 1):
             torch.testing.assert_close(semantic[state == j, branch], weights)
@@ -206,80 +258,107 @@ def check_rdcp(build, args, extras):
     torch.testing.assert_close(discriminative[full, 1], cls_calls[1][:, 0])
     torch.testing.assert_close(semantic[full], torch.full_like(semantic[full], 1 / semantic.size(-1)))
     case.zero_grad()
-    out["output"].square().mean().backward()
+    torch.nn.functional.cross_entropy(out["output"], torch.arange(len(state)) % 2).backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in head.parameters())
-    assert head.role_token_scale.grad.abs().sum() > 0 and head.modal_state_logits.grad.abs().sum() > 0
+    assert (head.role_queries.grad.norm(dim=-1) > 0).all()
+    assert case.prompter.linear_out.weight.grad.norm() > 0
+    assert case.label_enhanced.grad.norm() > 0
+    assert case.rdnw.label_q.weight.grad.norm() > 0
+    for gen in (case.generator_t, case.generator_i):
+        assert gen.router.linear_rem.weight.grad.norm() > 0
 
-    opt_rdcp, _ = get_optim(10, case, 1e-3, 5e-5, roles_lr_scale=0.1, roles_weight_decay=0.05,
-                            rdcp_lr_scale=0.1, rdcp_weight_decay=0.05, rdcp_adapter_only=True)
-    assert len(opt_rdcp.param_groups) == 3 and opt_rdcp.param_groups[2]["lr"] == 1e-4
-    adapter_ids = {id(p) for p in opt_rdcp.param_groups[2]["params"]}
-    assert id(head.role_token_scale) in adapter_ids and id(head.modal_state_logits) in adapter_ids
-    assert id(head.q_proj.weight) not in adapter_ids
-    print("PASS RDCP: role-differential SAIM prompter, clean dual-stream readout, frozen pooler, gradient isolation & adapter grouping")
+    # 控制 ViLT patch 采样。只更改缺失行的隐藏输入，或邻居 padding，预测均不应变化。
+    case.eval()
+    with torch.no_grad():
+        torch.manual_seed(7)
+        layer = case.encoder_layer[0]
+        with patch.object(layer, "forward", wraps=layer.forward) as call:
+            ref = case(**batch, return_missing_prediction=True)
+        assert call.call_count == 1
+        for key, rows in (("pixel_values", state == 1), ("input_ids", state == 0),
+                          ("r_t_list", ~batch["neighbor_text_mask"])):
+            changed = batch[key].clone()
+            changed[rows] = 100. if key != "input_ids" else (changed[rows] + 1) % 32
+            torch.manual_seed(7)
+            actual = case(**dict(batch, **{key: changed}), return_missing_prediction=True)
+            torch.testing.assert_close(actual, ref, atol=0, rtol=0)
+
+    opt_rccp, _ = get_optim(10, case, 1e-3, 5e-5, rdnw_lr_scale=0.1, rdnw_weight_decay=0.05)
+    assert len(opt_rccp.param_groups) == 2
+    base_ids = {id(p) for p in opt_rccp.param_groups[0]["params"]}
+    assert {id(p) for p in head.parameters()} <= base_ids
+    print("PASS RCCP: aligned dual neighborhoods, original routing, gradients and single-pass isolation")
 
 
 def check_offline():
+    legacy = ["--config-name=redeem_config", "model_para.cross_role=true",
+              "model_para.prompter_mode=rdcp", "model_para.rdcp_query_weighting=role",
+              "optim_para.roles_lr_scale=0.1", "save_path=checkpoints/rdcp"]
+    expected = ["--config-name=rana_baseline", "model_para.rdnw=true",
+                "model_para.prompter_mode=rccp", "model_para.rccp_query_weighting=role",
+                "optim_para.rdnw_lr_scale=0.1", "save_path=checkpoints/rdcp"]
+    assert canonical_args(legacy) == canonical_args(expected) == expected
+    print("PASS RANA: CLI aliases and unchanged output path")
     check_canc()
     check_attention_mask()
-    # 小型 ViLT 走实际 REDEEM 前向，无需下载权重；邻居标签刻意混合，避免梯度天然为零。
+    # 小型 ViLT 走实际 RANA 前向，无需下载权重；邻居标签刻意混合，避免梯度天然为零。
     def build(**overrides):
         torch.manual_seed(2026)
         cfg = ViltConfig(hidden_size=16, intermediate_size=32, num_attention_heads=2,
                          num_hidden_layers=1, vocab_size=32, image_size=16, patch_size=8,
                          position_embedding_type="none")  # 仓库绝对位置插值只支持 768 维
-        kwargs = dict(cross_role=True, missing_type="both", cross_role_dropout=0.2, prompt_len=2)
+        kwargs = dict(rdnw=True, missing_type="both", rdnw_dropout=0.2, prompt_len=2)
         kwargs.update(overrides)
-        return redeem(ViltModel(cfg), "hatememes", 4, 5, device="cpu", prompt_pos=0,
-                      dropout_rate=0.2, k=3, hs=16, **kwargs)
+        return RANA(ViltModel(cfg), "hatememes", 4, 5, device="cpu", prompt_pos=0,
+                    dropout_rate=0.2, k=3, hs=16, **kwargs)
 
     default = build()
     def opt(model, **overrides):
         return get_optim(10, model, lr=.001, weight_decay=.01, **overrides)
 
-    baseline = build(cross_role=False)
-    for model, kwargs in ((default, {}), (baseline, {}), (baseline, dict(roles_lr_scale=.4, roles_weight_decay=.05))):
+    baseline = build(rdnw=False)
+    for model, kwargs in ((default, {}), (baseline, {}), (baseline, dict(rdnw_lr_scale=.4, rdnw_weight_decay=.05))):
         groups = opt(model, **kwargs)[0].param_groups
         assert len(groups) == 1 and groups[0]["lr"] == .001 and groups[0]["weight_decay"] == .01
         assert list(map(id, groups[0]["params"])) == list(map(id, model.parameters()))
     for scale, decay in ((.5, None), (1., 0.), (.5, .02)):
-        optimizer, scheduler = opt(default, roles_lr_scale=scale, roles_weight_decay=decay)
-        base, roles = optimizer.param_groups
-        for group, prefix in ((base, False), (roles, True)):
+        optimizer, scheduler = opt(default, rdnw_lr_scale=scale, rdnw_weight_decay=decay)
+        base, rdnw = optimizer.param_groups
+        for group, prefix in ((base, False), (rdnw, True)):
             assert {id(p) for p in group["params"]} == {
-                id(p) for name, p in default.named_parameters() if p.requires_grad and name.startswith("roles.") == prefix}
+                id(p) for name, p in default.named_parameters() if p.requires_grad and name.startswith("rdnw.") == prefix}
         assert (base["lr"], base["weight_decay"]) == (.001, .01)
-        assert (roles["lr"], roles["weight_decay"]) == (.001 * scale, .01 if decay is None else decay)
+        assert (rdnw["lr"], rdnw["weight_decay"]) == (.001 * scale, .01 if decay is None else decay)
         optimizer.step()
         scheduler.step()
-        assert roles["lr"] == base["lr"] * scale
-    for kwargs in (dict(roles_lr_scale=0), dict(roles_lr_scale=-1), dict(roles_weight_decay=-.1)):
+        assert rdnw["lr"] == base["lr"] * scale
+    for kwargs in (dict(rdnw_lr_scale=0), dict(rdnw_lr_scale=-1), dict(rdnw_weight_decay=-.1)):
         try:
             opt(default, **kwargs)
         except ValueError as exc:
             assert next(iter(kwargs)) in str(exc)
         else:
             raise AssertionError("Invalid optimizer configuration accepted")
-    print("PASS roles optimizer: single-group compatibility, membership, decay, scaled LR schedule")
+    print("PASS RDNW optimizer: single-group compatibility, membership, decay, scaled LR schedule")
 
     features = [torch.randn(4, 16), torch.randn(4, 16), torch.randn(4, 5, 16), torch.randn(4, 5, 16)]
-    ref = default.eval().roles
+    ref = default.eval().rdnw
     q = ref.label_q(ref.joint(*features[:2]))[:, None]
     k = ref.label_k(ref.joint(*features[2:]))
     original = (q @ k.transpose(1, 2) * q.size(-1) ** -0.5).softmax(-1)
     torch.testing.assert_close(ref.neighbor_weights(*features), original, rtol=0, atol=0)
-    for invalid in (dict(cross_role_attn_temp=0), dict(cross_role_attn_temp=-.1),
-                    dict(cross_role_attn_temp=.5, cross_role=False)):
+    for invalid in (dict(rdnw_attn_temp=0), dict(rdnw_attn_temp=-.1),
+                    dict(rdnw_attn_temp=.5, rdnw=False)):
         try:
             build(**invalid)
         except ValueError as exc:
-            assert "cross_role_attn_temp" in str(exc)
+            assert "rdnw_attn_temp" in str(exc)
         else:
             raise AssertionError("Invalid cosine attention configuration accepted")
     unit_q = torch.nn.functional.normalize(q, dim=-1)
     unit_k = torch.nn.functional.normalize(k, dim=-1)
     cosine = ((unit_q @ unit_k.transpose(1, 2)) / .5).softmax(-1)
-    head = build(cross_role_attn_temp=.5).eval().roles
+    head = build(rdnw_attn_temp=.5).eval().rdnw
     head.load_state_dict(ref.state_dict(), strict=True)
     w = head.neighbor_weights(*features)
     torch.testing.assert_close(w, cosine, rtol=0, atol=0)
@@ -317,7 +396,7 @@ def check_offline():
             if state not in masks:
                 # 空组应与稠密掩码实现一样得到零梯度，而非 None。
                 assert all(p.grad is not None and not p.grad.count_nonzero() for p in gen.parameters())
-        grads = [p.grad for p in model.roles.parameters()]
+        grads = [p.grad for p in model.rdnw.parameters()]
         assert all(g is not None and g.isfinite().all() for g in grads)
         assert any(g.abs().sum() > 0 for g in grads)
 
@@ -340,8 +419,8 @@ def check_offline():
 
     # 两路标签故意相反，若误用了 i2i 标签或串行排名对齐，均值断言会失败。
     dual = build(complete_label_source="dual_fusion").eval()
-    torch.nn.init.zeros_(dual.roles.label_q.weight)
-    torch.nn.init.zeros_(dual.roles.label_q.bias)
+    torch.nn.init.zeros_(dual.rdnw.label_q.weight)
+    torch.nn.init.zeros_(dual.rdnw.label_q.bias)
     args["r_l_list"] = torch.zeros(n, 3, dtype=torch.long)
     full = mask == 2
     c = int(full.sum())
@@ -386,7 +465,7 @@ def check_offline():
     extras["t2t_labels"] = torch.tensor([[1, 0, 1]] * c)
     for source in ("i2i", "dual_fusion"):
         ref = build(complete_label_source=source)
-        film = build(complete_label_source=source, cross_role_state_film=True)
+        film = build(complete_label_source=source, rdnw_state_film=True)
         pairs = extras if source == "dual_fusion" else {"paired_text_mean": extras["paired_text_mean"]}
         torch.manual_seed(123)
         with torch.no_grad():
@@ -396,11 +475,11 @@ def check_offline():
         for key in ("output", "cls_effective_k", "rec_effective_k"):
             torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
         compute_loss(torch.arange(n) % 2, "hatememes", **actual).backward()
-        grad = film.roles.state_film.grad
+        grad = film.rdnw.state_film.grad
         assert grad is not None and grad.isfinite().all()
         assert grad.abs().sum(1).nonzero().flatten().tolist() == [0, 1, 2]
     print("PASS post-fuse FiLM: initial identity and state gradients for i2i/dual_fusion")
-    check_rdcp(build, args, extras)
+    check_rccp(build, args, extras)
 
 
 if __name__ == "__main__":
@@ -412,5 +491,5 @@ if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(2026)
     collator = Collator(128)
-    for mode, roles in (("both", False), ("both", True), ("text", True), ("image", True)):
-        check(mode, roles, device, collator)
+    for mode, rdnw in (("both", False), ("both", True), ("text", True), ("image", True)):
+        check(mode, rdnw, device, collator)
