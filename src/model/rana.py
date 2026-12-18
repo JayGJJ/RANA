@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 import torch.nn.functional as F
-from .modules import CMoEGenerator, SAIMPrompter, effective_k, token_mean
+from .modules import CompletionGenerator, SAIMPrompter, effective_k, token_mean
 from .rccp import RCCP
 from .rdnw import RDNW
 from .vilt import ViltModel
@@ -81,12 +81,12 @@ class RANA(torch.nn.Module):
 
         # define the filter for completion of missing information
         if missing_type == "text":
-            self.generator = CMoEGenerator(k=k, hs=hs)
+            self.generator = CompletionGenerator(k=k, hs=hs)
         elif missing_type == "image":
-            self.generator = CMoEGenerator(k=k, hs=hs)
+            self.generator = CompletionGenerator(k=k, hs=hs)
         elif missing_type == "both":
-            self.generator_t = CMoEGenerator(k=k, hs=hs)
-            self.generator_i = CMoEGenerator(k=k, hs=hs)
+            self.generator_t = CompletionGenerator(k=k, hs=hs)
+            self.generator_i = CompletionGenerator(k=k, hs=hs)
 
         # 各提示器在相同位置初始化共享的 Q/K/V 和输出投影。
         if self.prompter_mode == "rccp":
@@ -112,12 +112,24 @@ class RANA(torch.nn.Module):
             self.rdnw = RDNW(hs, **head_kwargs)
 
     def _load_from_state_dict(self, state_dict, prefix, *args):
-        # 兼容旧检查点的判别头前缀；若同时出现两套参数，保留严格加载的冲突检查。
+        # 兼容旧检查点前缀（roles -> rdnw；generator*.router/experts -> completion_head/candidate_projectors）。
+        renames = (
+            ("roles.", "rdnw."),
+            ("generator.router.", "generator.completion_head."),
+            ("generator_t.router.", "generator_t.completion_head."),
+            ("generator_i.router.", "generator_i.completion_head."),
+            ("generator.experts.", "generator.candidate_projectors."),
+            ("generator_t.experts.", "generator_t.candidate_projectors."),
+            ("generator_i.experts.", "generator_i.candidate_projectors."),
+        )
         for key in list(state_dict):
-            if key.startswith(prefix + "roles."):
-                new_key = prefix + "rdnw." + key[len(prefix + "roles."):]
-                if new_key not in state_dict:
-                    state_dict[new_key] = state_dict.pop(key)
+            for old_sub, new_sub in renames:
+                old_full = prefix + old_sub
+                if key.startswith(old_full):
+                    new_key = prefix + new_sub + key[len(old_full):]
+                    if new_key not in state_dict:
+                        state_dict[new_key] = state_dict.pop(key)
+                    break
         super()._load_from_state_dict(state_dict, prefix, *args)
 
     def _neighbor_labels(self, labels):

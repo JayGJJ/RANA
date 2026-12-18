@@ -8,7 +8,7 @@ from .modules import effective_k
 
 
 class RDNW(nn.Module):
-    """判别侧的邻居聚合；重建侧仍由原生 MACRouter 和 CMoE 负责。"""
+    """判别权重估计器（Discrimination Weighting Head）；补全侧由 CompletionWeightingHead 与 Candidate Projectors 负责。"""
     def __init__(self, dim, hidden=128, dropout=0.0, state_film=False, attn_temp=None):
         super().__init__()
         self.attn_temp = None if attn_temp is None else float(attn_temp)

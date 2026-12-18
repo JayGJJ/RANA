@@ -14,45 +14,47 @@ def effective_k(weights):
     return weights.detach().float().square().sum(dim=-1).reciprocal().clamp(1, weights.size(-1))
 
 
-class MACRouter(nn.Module):
+class CompletionWeightingHead(nn.Module):
+    """补全权重估计器（Completion Weighting Head），与判别侧 Discrimination Weighting Head 对称。"""
     def __init__(self, hs=768, **kwargs) -> None:
         super().__init__()
         self.linear_rem = nn.Linear(hs, hs)
         self.linear_ret = nn.Linear(hs, hs)
 
     def forward(self, rem_fea, ret_fea, **kwargs):
-        # 线性投影与 token 均值可交换；保留 K 维以及专家所需的完整序列。
+        # 线性投影与 token 均值可交换；保留 K 维以及候选表示投影器所需的完整序列。
         avg_rem_fea = self.linear_rem(rem_fea.mean(dim=1))
         avg_ret_fea = self.linear_ret(ret_fea.mean(dim=2))
-        routing_score = torch.matmul(avg_rem_fea.unsqueeze(1), avg_ret_fea.transpose(2,1))
-        return routing_score.squeeze(1).softmax(dim=1)
+        completion_weights = torch.matmul(avg_rem_fea.unsqueeze(1), avg_ret_fea.transpose(2, 1))
+        return completion_weights.squeeze(1).softmax(dim=1)
 
 
-class CMoEGenerator(nn.Module):
+class CompletionGenerator(nn.Module):
+    """基于 Completion Weighting Head 与按位 Candidate Projectors 的缺失模态补全分支。"""
     def __init__(self, k, hs=768, **kwargs):
         super().__init__()
-        self.router = MACRouter(hs=hs)
-        self.num_expert = k
-        self.experts = nn.ModuleList([
+        self.completion_head = CompletionWeightingHead(hs=hs)
+        self.num_projectors = k
+        self.candidate_projectors = nn.ModuleList([
             nn.Sequential(
                 nn.Linear(hs, hs),
                 nn.ReLU(),
                 nn.Linear(hs, hs)
-            ) for _ in range(self.num_expert)
+            ) for _ in range(self.num_projectors)
         ])
 
     def forward(self, rem_fea, ret_fea, return_effective_k=False, return_weights=False, **kwargs):
-        routing_score = self.router(rem_fea, ret_fea)
-        expert_outs = []
-        for k in range(self.num_expert):
-            expert_outs.append(self.experts[k](ret_fea[:, k]))  # [B, S, hs]
-        expert_outs = torch.stack(expert_outs, dim=1)  # [B, K, S, hs]
-        gen_fea = torch.einsum('bksd,bk->bsd', expert_outs, routing_score)
+        completion_weights = self.completion_head(rem_fea, ret_fea)
+        candidates = []
+        for k in range(self.num_projectors):
+            candidates.append(self.candidate_projectors[k](ret_fea[:, k]))  # [B, S, hs]
+        candidates = torch.stack(candidates, dim=1)  # [B, K, S, hs]
+        gen_fea = torch.einsum('bksd,bk->bsd', candidates, completion_weights)
         if return_weights:
-            # 返回本次重建实际使用的路由权重，避免为提示分支重新计算。
-            return gen_fea, routing_score
+            # 返回本次补全实际使用的补全角色权重，供 RCCP 复用。
+            return gen_fea, completion_weights
         if return_effective_k:
-            return gen_fea, effective_k(routing_score)
+            return gen_fea, effective_k(completion_weights)
         return gen_fea
 
 class _CrossModalAttention(nn.Module):

@@ -76,7 +76,7 @@ def check(mode, rdnw, device, collator):
                 if mode == "both":
                     for m, gen in (("text", model.generator_t), ("image", model.generator_i)):
                         if len(predictions[m]):
-                            grad = next(gen.experts.parameters()).grad
+                            grad = next(gen.candidate_projectors.parameters()).grad
                             assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
         print(f"PASS {mode=} {rdnw=} {split=}", flush=True)
 
@@ -197,10 +197,17 @@ def check_rccp(build, args, extras):
     assert isinstance(case.rdnw, RDNW) and isinstance(case.prompter, RCCP)
     assert torch.equal(torch.random.get_rng_state(), rng_after_init)
     torch.testing.assert_close(case.state_dict(), uniform.state_dict(), rtol=0, atol=0)
-    # 模拟旧版权重，并确认严格加载确实覆盖了判别头参数。
-    legacy = {k.replace("rdnw.", "roles.", 1): v for k, v in uniform.state_dict().items()}
+    # 模拟旧版权重（roles + router + experts），确认严格加载完整迁移所有重命名参数。
+    legacy = {
+        k.replace("rdnw.", "roles.", 1)
+         .replace(".completion_head.", ".router.", 1)
+         .replace(".candidate_projectors.", ".experts.", 1): v
+        for k, v in uniform.state_dict().items()
+    }
     with torch.no_grad():
         case.rdnw.label_q.weight.zero_()
+        case.generator_t.completion_head.linear_rem.weight.zero_()
+        case.generator_t.candidate_projectors[0][0].weight.zero_()
     case.load_state_dict(legacy, strict=True)
     torch.testing.assert_close(case.state_dict(), uniform.state_dict(), rtol=0, atol=0)
     print("PASS RANA: strict checkpoint migration")
@@ -235,7 +242,7 @@ def check_rccp(build, args, extras):
         return weights
 
     original_weights = case.rdnw.neighbor_weights
-    hooks = [gen.router.register_forward_hook(lambda _, x, y: rec_calls.append(y))
+    hooks = [gen.completion_head.register_forward_hook(lambda _, x, y: rec_calls.append(y))
              for gen in (case.generator_t, case.generator_i)]
     hooks.append(head.register_forward_hook(lambda _, x, y: rccp_calls.append((x, y))))
     case.train()
@@ -265,7 +272,7 @@ def check_rccp(build, args, extras):
     assert case.label_enhanced.grad.norm() > 0
     assert case.rdnw.label_q.weight.grad.norm() > 0
     for gen in (case.generator_t, case.generator_i):
-        assert gen.router.linear_rem.weight.grad.norm() > 0
+        assert gen.completion_head.linear_rem.weight.grad.norm() > 0
 
     # 控制 ViLT patch 采样。只更改缺失行的隐藏输入，或邻居 padding，预测均不应变化。
     case.eval()
