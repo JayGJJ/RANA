@@ -1,15 +1,12 @@
 import os
-import torch
-import torch.nn.functional as F
-from torchmetrics import Accuracy, F1Score, AUROC
-import torch
-from torch.optim.lr_scheduler import LambdaLR
 import logging
-import os
 import random
 from datetime import datetime
 import numpy as np
 import torch
+import torch.nn.functional as F
+from torch.optim.lr_scheduler import LambdaLR
+from torchmetrics import Accuracy, F1Score, AUROC
 from model import RANA
 from model import ViltModel, ViltImageProcessor
 import importlib
@@ -362,12 +359,7 @@ def generate_missing_table(missing_rate, missing_type, dataset_name, base_file_p
 def resize_image(img, size=(384, 384)):
     return img.resize(size, Image.BILINEAR)
 
-def load_model(is_baseline=False, **kargs):
-    if is_baseline:
-        pretrained_vilt = importlib.import_module(f"baselines.{kargs['model_name']}.vilt").ViltModel.from_pretrained('dandelin/vilt-b32-mlm')
-        model = importlib.import_module(f"baselines.{kargs['model_name']}.model.{kargs['model_name']}")
-        model = getattr(model, kargs['model_name'])
-        return model(vilt=pretrained_vilt, **kargs)
+def load_model(**kargs):
     pretrained_vilt = ViltModel.from_pretrained('dandelin/vilt-b32-mlm')
     model = RANA(vilt=pretrained_vilt, **kargs)
     return model
@@ -383,10 +375,6 @@ def get_dataset(dataset_name: str, model_name: str, **kargs):
     dataset = dataset_class(**kargs)
     return dataset
 
-def get_collator(max_text_len, **kargs):
-    collator = Collator(max_text_len, **kargs)
-    return collator
-
 def get_evaluator(task_id, device):
     if task_id == "mmimdb":
         evaluator = MMIMDbMetric(device)
@@ -398,11 +386,10 @@ def get_evaluator(task_id, device):
     return evaluator
 
 class Collator:
-    def __init__(self, max_text_len, is_baseline=False, **kargs):
+    def __init__(self, max_text_len, **kargs):
         self.image_processor = ViltImageProcessor.from_pretrained('dandelin/vilt-b32-mlm')
         self.tokenizer = BertTokenizer.from_pretrained('dandelin/vilt-b32-mlm', do_lower_case=True)
         self.max_text_len = max_text_len
-        self.is_baseline = is_baseline
 
     def __call__(self, batch):
         text = [item['text'] for item in batch]
@@ -428,16 +415,6 @@ class Collator:
         label = torch.tensor(label,dtype=torch.float)
         missing_mask = [item['missing_mask'] for item in batch]
 
-        if self.is_baseline:
-            return {
-                "input_ids": torch.tensor(input_ids,dtype=torch.int64),
-                "pixel_values": pixel_values,
-                "pixel_mask": pixel_mask,
-                "token_type_ids": token_type_ids,
-                "attention_mask": attention_mask,
-                "label": label,
-                "missing_mask": missing_mask
-            }
         r_t_list = [item['r_t_list'] for item in batch]
         r_i_list = [item['r_i_list'] for item in batch]
         r_l_list = [item['r_l_list'] for item in batch]
@@ -721,6 +698,3 @@ class Food101Metric:
         return {
             "accuracy": accuracy,
         }
-
-if __name__ == "__main__":
-    load_model(is_baseline=True, model_name='maps', dataset_name='mmimdb')

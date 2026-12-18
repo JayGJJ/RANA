@@ -2,7 +2,7 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from colorama import Back, Fore, Style
+from colorama import Fore, Style
 from .core_tools import (
     get_optim, 
     make_saving_folder_and_logger, 
@@ -17,7 +17,6 @@ from .core_tools import (
 import os
 from omegaconf import DictConfig
 import numpy as np
-from omegaconf import DictConfig
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 

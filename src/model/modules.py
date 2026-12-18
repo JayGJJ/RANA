@@ -43,7 +43,7 @@ class CompletionGenerator(nn.Module):
             ) for _ in range(self.num_projectors)
         ])
 
-    def forward(self, rem_fea, ret_fea, return_effective_k=False, return_weights=False, **kwargs):
+    def forward(self, rem_fea, ret_fea, return_weights=False, **kwargs):
         completion_weights = self.completion_head(rem_fea, ret_fea)
         candidates = []
         for k in range(self.num_projectors):
@@ -53,8 +53,6 @@ class CompletionGenerator(nn.Module):
         if return_weights:
             # 返回本次补全实际使用的补全角色权重，供 RCCP 复用。
             return gen_fea, completion_weights
-        if return_effective_k:
-            return gen_fea, effective_k(completion_weights)
         return gen_fea
 
 class _CrossModalAttention(nn.Module):

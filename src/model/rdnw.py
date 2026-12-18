@@ -4,8 +4,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .modules import effective_k
-
 
 class RDNW(nn.Module):
     """判别权重估计器（Discrimination Weighting Head）；补全侧由 CompletionWeightingHead 与 Candidate Projectors 负责。"""
@@ -44,8 +42,3 @@ class RDNW(nn.Module):
             k = F.normalize(k, dim=-1)
             scores = (q @ k.transpose(1, 2)) / self.attn_temp
         return scores.softmax(-1)
-
-    def label_prompt(self, image, text, neighbor_image, neighbor_text, label_values, query_state=None):
-        weights = self.neighbor_weights(image, text, neighbor_image, neighbor_text, query_state)
-        # V 直接使用邻居类别嵌入；不做投影，也不额外叠加等权标签。
-        return weights @ label_values, effective_k(weights.squeeze(1))
